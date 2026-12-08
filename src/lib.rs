@@ -19,6 +19,8 @@
 
 pub mod config;
 pub mod coop;
+pub mod coop_items;
+pub mod coop_world;
 pub mod d3d12_quad;
 pub mod gpu;
 pub mod hook;
@@ -992,6 +994,11 @@ fn resolve_real_get_async_key_state() -> Option<GetAsyncKeyStateFn> {
             std::mem::transmute::<unsafe extern "system" fn() -> isize, GetAsyncKeyStateFn>(p)
         })
     })
+}
+
+/// Real key state for other modules (larp hooks the normal `GetAsyncKeyState` and hides keys).
+pub(crate) fn real_key_down(vk: i32) -> bool {
+    key_down(vk)
 }
 
 #[inline]
@@ -3973,6 +3980,17 @@ fn cached_preview_backdrop(stuff_dir: &std::path::Path) -> Option<&'static [u32]
 /// Launches the standalone interactive Win32 preview window.
 pub fn run_preview_window() {
     gpu::run_interactive_preview();
+}
+
+/// Preview tool (`EZS_SHOT=<dir> menyoo-preview`): one composited frame of the EzsMenu window
+/// on browser tab `tab`.
+pub fn ezs_preview_frame(tab: usize) -> Option<Vec<u32>> {
+    force_enable_for_preview();
+    {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.state.ezs_set_tab(tab);
+    }
+    render_preview_frame()
 }
 
 pub(crate) fn render_preview_frame() -> Option<Vec<u32>> {

@@ -2417,7 +2417,11 @@ fn detect_menu_icon(item: &MenuItem, current_sub: SubmenuId) -> Option<MenuIcon>
             | SubmenuId::WardrobePartTransfer
             | SubmenuId::WardrobeItemsBrowser
             | SubmenuId::TattooStudio
-            | SubmenuId::VipNightlifeHub => MenuIcon::Wardrobe,
+            | SubmenuId::VipNightlifeHub
+            | SubmenuId::CoopAvatar
+            | SubmenuId::CoopAvatarOutfits
+            | SubmenuId::CoopAvatarHair
+            | SubmenuId::CoopAvatarNpc => MenuIcon::Wardrobe,
             SubmenuId::PlayerAnimations | SubmenuId::AnimationPlayer => MenuIcon::Anims,
             SubmenuId::SurvivalCores
             | SubmenuId::BodyProfiles
@@ -3054,6 +3058,8 @@ pub struct MenyooRenderer {
     previews: PreviewCache,
     icons: IconPackCache,
     modern_card_cache: Option<CachedModernCard>,
+    /// EzsMenu window chrome cache `(x0, y0, w, h, pixels)`.
+    ezs_chrome_cache: Option<(usize, usize, usize, usize, Vec<u32>)>,
     prev_dirty_rect: Option<[usize; 4]>,
     last_upload_rect: Option<[usize; 4]>,
     #[cfg(test)]
@@ -3070,6 +3076,7 @@ impl MenyooRenderer {
             previews: PreviewCache::default(),
             icons: IconPackCache::default(),
             modern_card_cache: None,
+            ezs_chrome_cache: None,
             prev_dirty_rect: None,
             last_upload_rect: None,
             #[cfg(test)]
@@ -3084,6 +3091,7 @@ impl MenyooRenderer {
         self.canvas.shadow_cache.clear();
         self.canvas.glare_cache = None;
         self.modern_card_cache = None;
+        self.ezs_chrome_cache = None;
     }
 
     /// Bounding rectangle `[x0, y0, x1, y1]` (half-open pixels) covering every pixel
@@ -3140,9 +3148,13 @@ impl MenyooRenderer {
         // (cuts open-menu `Vec<MenuItem>` + `String` heap allocations in half!).
         if state.is_open {
             let menu_items = state.build_items();
-            self.draw_menu_panel(state, &menu_items, phase, now);
-            if state.cfg.show_instructional {
-                self.draw_instructional_buttons(state, &menu_items);
+            if crate::menu::ONLINE_ONLY {
+                self.draw_ezs_window(state, &menu_items);
+            } else {
+                self.draw_menu_panel(state, &menu_items, phase, now);
+                if state.cfg.show_instructional {
+                    self.draw_instructional_buttons(state, &menu_items);
+                }
             }
         }
 
@@ -3186,6 +3198,635 @@ impl MenyooRenderer {
         self.prev_dirty_rect = curr_rect;
     }
 
+    /// Static EzsMenu window chrome (shadow, body, tab strip, toolbar, status bar, help card),
+    /// rasterised once and then blitted (~0.3 ms) on every redraw.
+    fn draw_ezs_chrome(&mut self) {
+        use crate::menu::{
+            EZS_HELP_W, EZS_HELP_X, EZS_LIST_ROWS, EZS_LIST_Y, EZS_ROW_H, EZS_STATUS_H, EZS_TABBAR_H,
+            EZS_TOOLBAR_H, EZS_WIN_H, EZS_WIN_W, EZS_WIN_X, EZS_WIN_Y,
+        };
+        let pad = 34i32;
+        let x0 = (EZS_WIN_X - pad).clamp(0, CANVAS_W as i32) as usize;
+        let y0 = (EZS_WIN_Y - pad).clamp(0, CANVAS_H as i32) as usize;
+        let x1 = (EZS_WIN_X + EZS_WIN_W + pad).clamp(0, CANVAS_W as i32) as usize;
+        let y1 = (EZS_WIN_Y + EZS_WIN_H + pad + 14).clamp(0, CANVAS_H as i32) as usize;
+        if let Some((cx0, cy0, cw, ch, ref px)) = self.ezs_chrome_cache
+            && cx0 == x0
+            && cy0 == y0
+            && cw == x1 - x0
+            && ch == y1 - y0
+        {
+            self.canvas.mark_dirty(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+            for dy in 0..ch {
+                let dst = (y0 + dy) * CANVAS_W + x0;
+                self.canvas.pixels[dst..dst + cw].copy_from_slice(&px[dy * cw..dy * cw + cw]);
+            }
+            return;
+        }
+        // Start from a clean area so the cache never captures other HUD pieces.
+        self.canvas.clear_rect([x0, y0, x1, y1]);
+        let r = 14.0f32;
+        let (wx, wy, ww, wh) = (EZS_WIN_X, EZS_WIN_Y, EZS_WIN_W, EZS_WIN_H);
+        self.canvas.draw_soft_shadow(wx, wy, ww, wh, r, 0, 14, 26.0, 175);
+        self.canvas.fill_rounded_rect(wx, wy, ww, wh, r, Rgba::new(19, 13, 31, 250));
+        // Tab strip.
+        self.canvas
+            .fill_rounded_rect_corners(wx, wy, ww, EZS_TABBAR_H, r, r, 0.0, 0.0, Rgba::new(10, 6, 19, 255));
+        // Toolbar.
+        self.canvas
+            .fill_rect(wx, wy + EZS_TABBAR_H, ww, EZS_TOOLBAR_H, Rgba::new(31, 23, 49, 255));
+        self.canvas.fill_rect(
+            wx,
+            wy + EZS_TABBAR_H + EZS_TOOLBAR_H - 1,
+            ww,
+            1,
+            Rgba::new(255, 255, 255, 18),
+        );
+        // Status bar.
+        let sy = wy + wh - EZS_STATUS_H;
+        self.canvas
+            .fill_rounded_rect_corners(wx, sy, ww, EZS_STATUS_H, 0.0, 0.0, r, r, Rgba::new(10, 6, 19, 255));
+        self.canvas.fill_rect(wx, sy, ww, 1, Rgba::new(255, 255, 255, 16));
+        // Help card.
+        let list_h = EZS_LIST_ROWS as i32 * EZS_ROW_H;
+        self.canvas
+            .fill_rounded_rect(EZS_HELP_X, EZS_LIST_Y, EZS_HELP_W, list_h, 12.0, Rgba::new(27, 20, 42, 255));
+        self.canvas.stroke_rounded_rect(
+            EZS_HELP_X,
+            EZS_LIST_Y,
+            EZS_HELP_W,
+            list_h,
+            12.0,
+            12.0,
+            12.0,
+            12.0,
+            1.0,
+            Rgba::new(255, 255, 255, 16),
+        );
+        // Window border.
+        self.canvas
+            .stroke_rounded_rect(wx, wy, ww, wh, r, r, r, r, 1.2, Rgba::new(178, 92, 255, 120));
+        let (cw, ch) = (x1 - x0, y1 - y0);
+        let mut buf = vec![0u32; cw * ch];
+        for dy in 0..ch {
+            let src = (y0 + dy) * CANVAS_W + x0;
+            buf[dy * cw..dy * cw + cw].copy_from_slice(&self.canvas.pixels[src..src + cw]);
+        }
+        self.ezs_chrome_cache = Some((x0, y0, cw, ch, buf));
+        self.canvas.mark_dirty(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+    }
+
+    /// EzsMenu browser-style window: tabs, back button + address bar, list of section cards,
+    /// help panel with the selected option's explanation, and a key-hint status bar.
+    fn draw_ezs_window(&mut self, state: &MenyooState, items: &[MenuItem]) {
+        use crate::menu::{
+            EZS_HELP_W, EZS_HELP_X, EZS_LIST_ROWS, EZS_LIST_W, EZS_LIST_X, EZS_LIST_Y, EZS_ROW_H,
+            EZS_STATUS_H, EZS_TABBAR_H, EZS_TABS, EZS_WIN_H, EZS_WIN_W, EZS_WIN_X, EZS_WIN_Y,
+        };
+        let accent = Rgba::new(178, 92, 255, 255);
+        let accent_soft = Rgba::new(201, 160, 255, 255);
+        let text_main = Rgba::new(240, 235, 250, 255);
+        let text_dim = Rgba::new(158, 146, 184, 255);
+        let card = Rgba::new(27, 20, 42, 255);
+        let toolbar = Rgba::new(31, 23, 49, 255);
+        let hover = crate::menu::EZS_HOVER.load(std::sync::atomic::Ordering::Relaxed);
+        let (status_kind, status_text) = crate::menu::ezs_status_line();
+        let status_col = match status_kind {
+            2 => Rgba::new(52, 211, 120, 255),
+            1 => Rgba::new(245, 182, 60, 255),
+            _ => Rgba::new(140, 128, 160, 255),
+        };
+        let active_tab = state.ezs_tab();
+
+        self.draw_ezs_chrome();
+
+        // ---- Tab strip: logo, tabs, close button --------------------------------------------
+        let (wx, wy, ww) = (EZS_WIN_X, EZS_WIN_Y, EZS_WIN_W);
+        self.canvas.fill_rounded_gradient(
+            wx + 14,
+            wy + 9,
+            28,
+            28,
+            8.0,
+            8.0,
+            8.0,
+            8.0,
+            Rgba::new(196, 110, 255, 255),
+            Rgba::new(112, 28, 214, 255),
+            true,
+        );
+        let (ew, eh) = self.text.measure("E", MenuFont::Arial, 18, true);
+        self.text.draw(
+            &mut self.canvas,
+            "E",
+            wx + 14 + (28 - ew) / 2,
+            wy + 9 + (28 - eh) / 2,
+            MenuFont::Arial,
+            18,
+            true,
+            Rgba::new(255, 255, 255, 255),
+            None,
+        );
+        let (_, lh) = self.text.measure(crate::menu::EZS_MENU_NAME, MenuFont::Arial, 17, true);
+        self.text.draw(
+            &mut self.canvas,
+            crate::menu::EZS_MENU_NAME,
+            wx + 50,
+            wy + (EZS_TABBAR_H - lh) / 2,
+            MenuFont::Arial,
+            17,
+            true,
+            text_main,
+            None,
+        );
+        for (i, name) in EZS_TABS.iter().enumerate() {
+            let (tx, ty, tw, th) = crate::menu::ezs_tab_rect(i);
+            let is_active = i == active_tab;
+            if is_active {
+                self.canvas
+                    .fill_rounded_rect_corners(tx, ty, tw, th, 10.0, 10.0, 0.0, 0.0, toolbar);
+                self.canvas
+                    .fill_rounded_rect(tx + 12, ty + 1, tw - 24, 3, 1.5, accent);
+            } else {
+                if hover == i + 1 {
+                    self.canvas
+                        .fill_rounded_rect(tx + 3, ty + 4, tw - 6, th - 10, 8.0, Rgba::new(255, 255, 255, 18));
+                }
+                let next_active = i + 1 == active_tab;
+                if i + 1 < EZS_TABS.len() && !next_active {
+                    self.canvas
+                        .fill_rect(tx + tw + 1, ty + 10, 1, th - 20, Rgba::new(255, 255, 255, 26));
+                }
+            }
+            let col = if is_active || hover == i + 1 { text_main } else { text_dim };
+            let (nw, nh) = self.text.measure(name, MenuFont::Arial, 15, true);
+            let dot = i == 0;
+            let content_w = nw + if dot { 14 } else { 0 };
+            let mut nx = tx + (tw - content_w) / 2;
+            let ny = ty + (th - nh) / 2 + 1;
+            if dot {
+                self.canvas
+                    .fill_circle((nx + 4) as f32, (ty + th / 2 + 1) as f32, 4.0, status_col);
+                nx += 14;
+            }
+            self.text
+                .draw(&mut self.canvas, name, nx, ny, MenuFont::Arial, 15, true, col, None);
+        }
+        let (cx, cy, cw, ch) = crate::menu::ezs_close_rect();
+        if hover == 10 {
+            self.canvas
+                .fill_rounded_rect(cx, cy, cw, ch, 8.0, Rgba::new(214, 48, 72, 255));
+        }
+        let (xw, xh) = self.text.measure("✕", MenuFont::Arial, 16, false);
+        self.text.draw(
+            &mut self.canvas,
+            "✕",
+            cx + (cw - xw) / 2,
+            cy + (ch - xh) / 2,
+            MenuFont::Arial,
+            16,
+            false,
+            if hover == 10 { Rgba::new(255, 255, 255, 255) } else { text_dim },
+            None,
+        );
+
+        // ---- Toolbar: back button + address bar ---------------------------------------------
+        let (bx, by, bw, bh) = crate::menu::ezs_back_rect();
+        let can_back = state.ezs_can_go_back();
+        if can_back && hover == 11 {
+            self.canvas.fill_circle(
+                (bx + bw / 2) as f32,
+                (by + bh / 2) as f32,
+                (bw / 2) as f32,
+                Rgba::new(255, 255, 255, 28),
+            );
+        }
+        self.canvas.draw_chevron(
+            (bx + bw / 2 - 1) as f32,
+            (by + bh / 2) as f32,
+            6.5,
+            2,
+            if can_back { text_main } else { Rgba::new(92, 82, 112, 255) },
+        );
+        let ax = wx + 60;
+        let ay = wy + EZS_TABBAR_H + 9;
+        let aw = ww - 60 - 16;
+        let ah = 36;
+        self.canvas
+            .fill_rounded_rect(ax, ay, aw, ah, 18.0, Rgba::new(14, 9, 25, 255));
+        self.canvas.stroke_rounded_rect(
+            ax,
+            ay,
+            aw,
+            ah,
+            18.0,
+            18.0,
+            18.0,
+            18.0,
+            1.0,
+            Rgba::new(178, 92, 255, 80),
+        );
+        self.canvas
+            .fill_circle((ax + 20) as f32, (ay + ah / 2) as f32, 5.0, status_col);
+        let addr = state.ezs_address();
+        let (scheme, rest) = addr.split_at(6.min(addr.len()));
+        let (sw, shh) = self.text.measure(scheme, MenuFont::Arial, 16, false);
+        let tyy = ay + (ah - shh) / 2;
+        self.text
+            .draw(&mut self.canvas, scheme, ax + 36, tyy, MenuFont::Arial, 16, false, text_dim, None);
+        self.text.draw(
+            &mut self.canvas,
+            rest,
+            ax + 36 + sw,
+            tyy,
+            MenuFont::Arial,
+            16,
+            true,
+            text_main,
+            None,
+        );
+        let st_fit = fit_text_ellipsis(&mut self.text, &status_text, MenuFont::Arial, 14, true, aw / 2);
+        let (stw, sth) = self.text.measure(&st_fit, MenuFont::Arial, 14, true);
+        let pill_w = stw + 24;
+        let pill_x = ax + aw - pill_w - 6;
+        self.canvas.fill_rounded_rect(
+            pill_x,
+            ay + 5,
+            pill_w,
+            ah - 10,
+            13.0,
+            Rgba::new(status_col.r, status_col.g, status_col.b, 34),
+        );
+        self.text.draw(
+            &mut self.canvas,
+            &st_fit,
+            pill_x + 12,
+            ay + (ah - sth) / 2,
+            MenuFont::Arial,
+            14,
+            true,
+            status_col,
+            None,
+        );
+
+        // ---- List of section cards -------------------------------------------------------------
+        let total = items.len();
+        let start = crate::menu::ezs_scroll_start(state.current_op, total);
+        let end = (start + EZS_LIST_ROWS).min(total);
+        let (lx, ly, lw, rh) = (EZS_LIST_X, EZS_LIST_Y, EZS_LIST_W, EZS_ROW_H);
+        if total == 0 {
+            self.text.draw(
+                &mut self.canvas,
+                "Nada por aquí todavía",
+                lx + 16,
+                ly + 16,
+                MenuFont::Arial,
+                16,
+                false,
+                text_dim,
+                None,
+            );
+        }
+        // Cards behind each run of option rows.
+        let mut run_start: Option<usize> = None;
+        for idx in start..=end {
+            let is_opt = idx < end && !items[idx].is_break;
+            match (is_opt, run_start) {
+                (true, None) => run_start = Some(idx),
+                (false, Some(a)) => {
+                    let y = ly + (a - start) as i32 * rh;
+                    let h = (idx - a) as i32 * rh;
+                    self.canvas.fill_rounded_rect(lx, y, lw, h, 12.0, card);
+                    self.canvas.stroke_rounded_rect(
+                        lx,
+                        y,
+                        lw,
+                        h,
+                        12.0,
+                        12.0,
+                        12.0,
+                        12.0,
+                        1.0,
+                        Rgba::new(255, 255, 255, 14),
+                    );
+                    run_start = None;
+                }
+                _ => {}
+            }
+        }
+        let any_icon = items[start..end]
+            .iter()
+            .any(|it| !it.is_break && detect_menu_icon(it, state.current_sub).is_some());
+        let mut selected: Option<&MenuItem> = None;
+        for idx in start..end {
+            let item = &items[idx];
+            let ry = ly + (idx - start) as i32 * rh;
+            if item.is_break {
+                let raw = item.label.trim().trim_matches('-').trim().to_uppercase();
+                let shown = fit_text_ellipsis(&mut self.text, &raw, MenuFont::Arial, 13, true, lw - 12);
+                let (_, bh2) = self.text.measure(&shown, MenuFont::Arial, 13, true);
+                self.text.draw(
+                    &mut self.canvas,
+                    &shown,
+                    lx + 6,
+                    ry + rh - bh2 - 8,
+                    MenuFont::Arial,
+                    13,
+                    true,
+                    accent_soft,
+                    None,
+                );
+                continue;
+            }
+            let is_sel = idx == state.current_op;
+            if is_sel {
+                selected = Some(item);
+            }
+            let prev_opt = idx > start && !items[idx - 1].is_break;
+            if prev_opt && !is_sel && idx - 1 != state.current_op {
+                self.canvas
+                    .fill_rect(lx + 16, ry, lw - 32, 1, Rgba::new(255, 255, 255, 13));
+            }
+            if is_sel {
+                self.canvas
+                    .fill_rounded_rect(lx + 4, ry + 3, lw - 8, rh - 6, 9.0, Rgba::new(150, 60, 255, 72));
+                self.canvas
+                    .fill_rounded_rect(lx + 5, ry + 11, 3, rh - 22, 1.5, accent);
+            }
+            let cyf = ry as f32 + rh as f32 * 0.5;
+            let re = lx + lw - 18;
+            let text_col = if is_sel { Rgba::new(255, 255, 255, 255) } else { text_main };
+            let max_right = (lw * 45) / 100;
+            let (right_w, right_txt) = match &item.right {
+                ItemRight::None => (0, None),
+                ItemRight::SubmenuArrow => (18, None),
+                ItemRight::ToggleGlobe(_) => (44, None),
+                ItemRight::Tick(_) => (24, None),
+                ItemRight::Slider { text, .. } => {
+                    let f = fit_text_ellipsis(&mut self.text, text, MenuFont::Arial, 15, true, max_right - 40);
+                    let (vw, _) = self.text.measure(&f, MenuFont::Arial, 15, true);
+                    (vw + 40, Some(f))
+                }
+                ItemRight::Tag(t) => {
+                    let f = fit_text_ellipsis(&mut self.text, t, MenuFont::Arial, 14, true, max_right - 24);
+                    let (vw, _) = self.text.measure(&f, MenuFont::Arial, 14, true);
+                    (vw + 24, Some(f))
+                }
+            };
+            let icon = detect_menu_icon(item, state.current_sub);
+            let label_x = if any_icon { lx + 50 } else { lx + 20 };
+            if let Some(ic) = icon {
+                let mask = *self.icons.resolve(&state.stuff_dir, ic);
+                let icol = if is_sel { Rgba::new(255, 255, 255, 255) } else { accent_soft };
+                self.canvas.blit_alpha_mask(lx + 28, ry + rh / 2, ICON_SZ, &mask, icol);
+            }
+            let max_label = (re - right_w - 12 - label_x).max(60);
+            let label = fit_text_ellipsis(&mut self.text, &item.label, MenuFont::Arial, 17, is_sel, max_label);
+            let (_, lh2) = self.text.measure(&label, MenuFont::Arial, 17, is_sel);
+            self.text.draw(
+                &mut self.canvas,
+                &label,
+                label_x,
+                ry + (rh - lh2) / 2,
+                MenuFont::Arial,
+                17,
+                is_sel,
+                text_col,
+                None,
+            );
+            match &item.right {
+                ItemRight::None => {}
+                ItemRight::SubmenuArrow => {
+                    self.canvas.draw_chevron(
+                        (re - 4) as f32,
+                        cyf,
+                        5.0,
+                        3,
+                        if is_sel { text_col } else { text_dim },
+                    );
+                }
+                ItemRight::ToggleGlobe(on) => {
+                    // Pill switch: purple track + knob on the right when ON.
+                    let (tw2, th2) = (42, 22);
+                    let tx2 = re - tw2;
+                    let ty2 = ry + (rh - th2) / 2;
+                    let track = if *on { Rgba::new(150, 60, 255, 255) } else { Rgba::new(255, 255, 255, 38) };
+                    self.canvas.fill_rounded_rect(tx2, ty2, tw2, th2, 11.0, track);
+                    let knob_x = if *on { tx2 + tw2 - 11 } else { tx2 + 11 };
+                    let knob = if *on { Rgba::new(255, 255, 255, 255) } else { Rgba::new(196, 186, 214, 255) };
+                    self.canvas.fill_circle(knob_x as f32, cyf, 8.0, knob);
+                }
+                ItemRight::Tick(on) => {
+                    if *on {
+                        self.canvas
+                            .draw_tick((re - 8) as f32, cyf, 8.5, Rgba::new(52, 211, 120, 255));
+                    }
+                }
+                ItemRight::Slider { adjustable, .. } => {
+                    let shown = right_txt.unwrap_or_default();
+                    let (vw, vh) = self.text.measure(&shown, MenuFont::Arial, 15, true);
+                    let px = re - vw - 30;
+                    let py = ry + (rh - 26) / 2;
+                    self.canvas
+                        .fill_rounded_rect(px, py, vw + 30, 26, 13.0, Rgba::new(255, 255, 255, 18));
+                    if *adjustable {
+                        self.canvas.draw_chevron((px + 9) as f32, cyf, 4.5, 2, text_dim);
+                        self.canvas
+                            .draw_chevron((px + vw + 21) as f32, cyf, 4.5, 3, text_dim);
+                    }
+                    self.text.draw(
+                        &mut self.canvas,
+                        &shown,
+                        px + 15,
+                        ry + (rh - vh) / 2,
+                        MenuFont::Arial,
+                        15,
+                        true,
+                        text_col,
+                        None,
+                    );
+                }
+                ItemRight::Tag(_) => {
+                    let shown = right_txt.unwrap_or_default();
+                    let (vw, vh) = self.text.measure(&shown, MenuFont::Arial, 14, true);
+                    let px = re - vw - 20;
+                    let py = ry + (rh - 26) / 2;
+                    self.canvas
+                        .fill_rounded_rect(px, py, vw + 20, 26, 13.0, Rgba::new(255, 255, 255, 16));
+                    self.text.draw(
+                        &mut self.canvas,
+                        &shown,
+                        px + 10,
+                        ry + (rh - vh) / 2,
+                        MenuFont::Arial,
+                        14,
+                        true,
+                        if is_sel { text_col } else { accent_soft },
+                        None,
+                    );
+                }
+            }
+        }
+        // Scrollbar.
+        let track_h = EZS_LIST_ROWS as i32 * rh;
+        if total > EZS_LIST_ROWS {
+            let tx = lx + lw + 8;
+            self.canvas
+                .fill_rounded_rect(tx, ly, 5, track_h, 2.5, Rgba::new(255, 255, 255, 14));
+            let thumb_h = ((track_h as usize * EZS_LIST_ROWS) / total).max(36) as i32;
+            let max_start = total - EZS_LIST_ROWS;
+            let thumb_y = ly + ((track_h - thumb_h) as usize * start / max_start.max(1)) as i32;
+            self.canvas
+                .fill_rounded_rect(tx, thumb_y, 5, thumb_h, 2.5, Rgba::new(178, 92, 255, 190));
+        }
+
+        // ---- Help panel ------------------------------------------------------------------------
+        let (hx, hw) = (EZS_HELP_X, EZS_HELP_W);
+        let inner_w = hw - 40;
+        self.text
+            .draw(&mut self.canvas, "AYUDA", hx + 20, ly + 18, MenuFont::Arial, 12, true, accent_soft, None);
+        let mut y = ly + 42;
+        if let Some(sel) = selected {
+            for line in wrap_lines(&mut self.text, &sel.label, MenuFont::Arial, 19, true, inner_w, 3) {
+                self.text
+                    .draw(&mut self.canvas, &line, hx + 20, y, MenuFont::Arial, 19, true, text_main, None);
+                y += 25;
+            }
+            y += 8;
+            self.canvas
+                .fill_rect(hx + 20, y, inner_w, 1, Rgba::new(255, 255, 255, 20));
+            y += 14;
+            let status_top = ly + track_h - 112;
+            let max_lines = ((status_top - 12 - y) / 21).max(1) as usize;
+            for line in wrap_lines(&mut self.text, &sel.description, MenuFont::Arial, 15, false, inner_w, max_lines) {
+                self.text.draw(
+                    &mut self.canvas,
+                    &line,
+                    hx + 20,
+                    y,
+                    MenuFont::Arial,
+                    15,
+                    false,
+                    Rgba::new(214, 206, 232, 255),
+                    None,
+                );
+                y += 21;
+            }
+        } else {
+            self.text.draw(
+                &mut self.canvas,
+                "Elige una opción para ver qué hace.",
+                hx + 20,
+                y,
+                MenuFont::Arial,
+                15,
+                false,
+                text_dim,
+                None,
+            );
+        }
+        // Connection box at the bottom of the help panel.
+        let bxx = hx + 12;
+        let byy = ly + track_h - 104;
+        let bww = hw - 24;
+        self.canvas
+            .fill_rounded_rect(bxx, byy, bww, 92, 10.0, Rgba::new(16, 10, 28, 255));
+        self.text
+            .draw(&mut self.canvas, "CONEXIÓN", bxx + 14, byy + 12, MenuFont::Arial, 12, true, text_dim, None);
+        self.canvas
+            .fill_circle((bxx + 19) as f32, (byy + 45) as f32, 5.0, status_col);
+        let st_line = fit_text_ellipsis(&mut self.text, &status_text, MenuFont::Arial, 15, true, bww - 44);
+        self.text
+            .draw(&mut self.canvas, &st_line, bxx + 32, byy + 35, MenuFont::Arial, 15, true, status_col, None);
+        let st = crate::coop::status();
+        let extra = if st.mode == crate::coop::COOP_MODE_HOST && !st.lan_ipv4_display.is_empty() {
+            format!("Tu IP: {}", st.lan_ipv4_display)
+        } else if st.mode == crate::coop::COOP_MODE_CLIENT && !st.remote_addr.is_empty() {
+            format!("Sala: {}", st.remote_addr)
+        } else {
+            "Conéctate desde la pestaña Sala.".to_owned()
+        };
+        let extra = fit_text_ellipsis(&mut self.text, &extra, MenuFont::Arial, 14, false, bww - 28);
+        self.text
+            .draw(&mut self.canvas, &extra, bxx + 14, byy + 62, MenuFont::Arial, 14, false, text_dim, None);
+
+        // ---- Status bar: key hints + position ----------------------------------------------
+        let sy = wy + EZS_WIN_H - EZS_STATUS_H;
+        let use_ps = state_use_playstation_glyphs(state);
+        let open_key = crate::config::vk_name(state.cfg.open_key_vk);
+        let hints: Vec<(String, &str)> = if state.using_controller {
+            vec![
+                ("↑ ↓".into(), "Moverse"),
+                ((if use_ps { "✕" } else { "A" }).into(), "Elegir"),
+                ("← →".into(), "Pestañas"),
+                ((if use_ps { "○" } else { "B" }).into(), "Atrás"),
+            ]
+        } else {
+            vec![
+                ("↑ ↓".into(), "Moverse"),
+                ("Enter".into(), "Elegir"),
+                ("← →".into(), "Pestañas"),
+                ("Retroceso".into(), "Atrás"),
+                (open_key, "Cerrar"),
+            ]
+        };
+        let mut hx2 = wx + 18;
+        for (key, label) in &hints {
+            let (kw, kh) = self.text.measure(key, MenuFont::Arial, 12, true);
+            let kp = kw + 14;
+            let ky = sy + (EZS_STATUS_H - 20) / 2;
+            self.canvas
+                .fill_rounded_rect(hx2, ky, kp, 20, 5.0, Rgba::new(255, 255, 255, 24));
+            self.text.draw(
+                &mut self.canvas,
+                key,
+                hx2 + 7,
+                ky + (20 - kh) / 2,
+                MenuFont::Arial,
+                12,
+                true,
+                text_main,
+                None,
+            );
+            hx2 += kp + 7;
+            let (lw2, lh3) = self.text.measure(label, MenuFont::Arial, 13, false);
+            self.text.draw(
+                &mut self.canvas,
+                label,
+                hx2,
+                sy + (EZS_STATUS_H - lh3) / 2,
+                MenuFont::Arial,
+                13,
+                false,
+                text_dim,
+                None,
+            );
+            hx2 += lw2 + 20;
+        }
+        let count = if total == 0 {
+            "EzsMenu".to_owned()
+        } else {
+            let opts = items.iter().filter(|it| !it.is_break).count();
+            let pos = items[..=state.current_op.min(total - 1)]
+                .iter()
+                .filter(|it| !it.is_break)
+                .count();
+            format!("{pos} / {opts}")
+        };
+        let (cw2, chh) = self.text.measure(&count, MenuFont::Arial, 13, true);
+        self.text.draw(
+            &mut self.canvas,
+            &count,
+            wx + ww - 18 - cw2,
+            sy + (EZS_STATUS_H - chh) / 2,
+            MenuFont::Arial,
+            13,
+            true,
+            text_dim,
+            None,
+        );
+    }
+
     fn draw_menu_panel(&mut self, state: &MenyooState, items: &[MenuItem], phase: f32, now: Instant) {
         if state.cfg.modern_ui {
             self.draw_menu_panel_modern(state, items, phase, now);
@@ -3200,7 +3841,7 @@ impl MenyooRenderer {
         // options top = 0.159 (172px), row_h = 0.035 (38px), footer_h = 0.0345 (37px).
         // Clamped safely inside the 1920x1080 virtual canvas so extreme `menu_pos_x`/`y` configs
         // or ultrawide/4K layouts never push header/footer off-screen (default `(0, 0)` untouched!).
-        let menu_w = 384i32;
+        let menu_w = crate::menu::MENU_PANEL_W;
         let banner_h = 90i32; // 0.083 * 1080 = 89.64px
         let lower_stripe_h = 22i32; // 0.020 * 1080 = 21.6px (shop-banner menus only!)
         let row_h = 38i32; // 0.035 * 1080 = 37.8px
@@ -3732,7 +4373,7 @@ impl MenyooRenderer {
         let visible_rows = total.min(MENU_MAXOP);
 
         // Exact mouse hit-testing geometry (`menu.rs:3335`), safely clamped to the 1920x1080 canvas:
-        let menu_w = 384i32;
+        let menu_w = crate::menu::MENU_PANEL_W;
         let row_h = 38i32;
         let list_h = (visible_rows as i32) * row_h;
 
@@ -5865,7 +6506,9 @@ impl MenyooRenderer {
                     t.chars().take(24).collect()
                 }
             };
-            let caption = if tag.in_vehicle {
+            let caption = if tag.dead {
+                format!("{clean_lbl}  MUERTO")
+            } else if tag.in_vehicle {
                 format!("{clean_lbl} [CAR]  {dist_m:.0}m")
             } else {
                 format!("{clean_lbl}  {dist_m:.0}m")
@@ -5884,11 +6527,33 @@ impl MenyooRenderer {
                 .fill_rounded_rect(px, py, pill_w, pill_h, r, Rgba::new(10, 14, 24, 212));
             self.canvas
                 .stroke_rounded_rect(px, py, pill_w, pill_h, r, r, r, r, 1.25, accent);
-            let dot_col = if tag.in_vehicle {
+            let dot_col = if tag.dead {
+                Rgba::new(235, 64, 52, 255)
+            } else if tag.in_vehicle {
                 Rgba::new(56, 210, 255, 255)
             } else {
                 Rgba::new(46, 232, 145, 255)
             };
+            // Their health: a thin bar along the bottom of the pill (green / yellow / red).
+            if !tag.dead
+                && let Some(h) = tag.health.filter(|h| h.is_finite())
+            {
+                let h = h.clamp(0.0, 1.0);
+                let bw = pill_w - 20;
+                let by = py + pill_h - 5;
+                self.canvas.fill_rect(px + 10, by, bw, 3, Rgba::new(40, 44, 52, 230));
+                let col = if h > 0.5 {
+                    Rgba::new(46, 232, 145, 255)
+                } else if h > 0.25 {
+                    Rgba::new(250, 200, 40, 255)
+                } else {
+                    Rgba::new(235, 64, 52, 255)
+                };
+                let fw = ((bw as f32) * h).round() as i32;
+                if fw > 0 {
+                    self.canvas.fill_rect(px + 10, by, fw, 3, col);
+                }
+            }
             self.canvas.fill_circle(
                 (px + 12) as f32,
                 py as f32 + (pill_h as f32) * 0.5,
@@ -6553,6 +7218,51 @@ fn fit_text_ellipsis(
         }
     }
     best
+}
+
+/// Greedy word wrap into at most `max_lines` lines; the last line ends in "..." if text is cut.
+fn wrap_lines(
+    text_rast: &mut TextRasterizer,
+    text: &str,
+    style: MenuFont,
+    px_h: i32,
+    bold: bool,
+    max_w: i32,
+    max_lines: usize,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cut = false;
+    for word in text.split_whitespace() {
+        let cand = if cur.is_empty() { word.to_owned() } else { format!("{cur} {word}") };
+        if text_rast.measure(&cand, style, px_h, bold).0 <= max_w || cur.is_empty() {
+            cur = cand;
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            if lines.len() >= max_lines {
+                cut = true;
+                break;
+            }
+            cur = word.to_owned();
+        }
+    }
+    if !cut && !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        cut = true;
+    }
+    if cut && let Some(last) = lines.last_mut() {
+        let with_dots = format!("{last}...");
+        *last = fit_text_ellipsis(text_rast, &with_dots, style, px_h, bold, max_w);
+    }
+    for l in lines.iter_mut() {
+        if text_rast.measure(l, style, px_h, bold).0 > max_w {
+            *l = fit_text_ellipsis(text_rast, l, style, px_h, bold, max_w);
+        }
+    }
+    lines
 }
 
 /// Word-wraps `text` into at most 2 clean lines fitting within `max_w` pixels.
@@ -7247,6 +7957,8 @@ mod tests {
                 screen_x: 960.0,
                 screen_y: CANVAS_H as f32 + 20.0,
                 in_vehicle: true,
+                health: Some(0.3),
+                dead: false,
             },
             super::super::coop::CoopNametag {
                 label: "Offscreen Far Left Peer".to_owned(),
@@ -7254,6 +7966,8 @@ mod tests {
                 screen_x: -180.0,
                 screen_y: 500.0,
                 in_vehicle: false,
+                health: Some(f32::NAN),
+                dead: true,
             },
         ];
         renderer.canvas.clear();

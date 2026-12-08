@@ -33,6 +33,262 @@ pub const MENU_SCROLLOP: usize = 8;
 pub const MENU_BETOP: usize = 6;
 pub const MENU_MAXOP: usize = 14;
 
+/// EzsMenu: the menu only shows the Online (P2P Co-Op) page; every other page, the search and
+/// the quick hotkeys are hidden. Unit tests keep the full Menyoo tree.
+pub const ONLINE_ONLY: bool = !cfg!(test);
+pub const EZS_MENU_NAME: &str = "EzsMenu";
+/// Menu panel width on the 1920x1080 canvas (EzsMenu is wider than Menyoo's classic 384 px).
+pub const MENU_PANEL_W: i32 = if ONLINE_ONLY { 480 } else { 384 };
+
+/// Avatar -> hair list: which kind of piece is shown (`slot` in names.json, label).
+const COOP_AVATAR_HAIR_SLOTS: [(&str, &str); 4] = [
+    ("hair", "Peinado"),
+    ("haircolor", "Color de pelo"),
+    ("beard", "Barba"),
+    ("mustache", "Bigote"),
+];
+static COOP_AVATAR_HAIR_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// ---------------------------------------------------------------------------------------------
+// EzsMenu browser-style window (1920x1080 canvas): tab strip, toolbar with an address bar,
+// a list of section cards on the left, a help panel on the right and a status bar.
+// The geometry is shared by `render.rs` (drawing) and `handle_mouse_ezs` (hit testing).
+// ---------------------------------------------------------------------------------------------
+pub const EZS_TABS: [&str; 4] = ["Sala", "Avatar", "Mundo", "Prueba"];
+const EZS_TAB_SLUGS: [&str; 4] = ["sala", "avatar", "mundo", "prueba"];
+static EZS_TAB: AtomicUsize = AtomicUsize::new(0);
+static EZS_SCROLL: AtomicUsize = AtomicUsize::new(0);
+static EZS_TAB_SWITCH_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Mouse hover target in the window chrome: 0 none, 1..=4 tabs, 10 close, 11 back.
+pub static EZS_HOVER: AtomicUsize = AtomicUsize::new(0);
+pub const EZS_WIN_W: i32 = 1040;
+pub const EZS_TABBAR_H: i32 = 46;
+pub const EZS_TOOLBAR_H: i32 = 54;
+pub const EZS_STATUS_H: i32 = 34;
+pub const EZS_ROW_H: i32 = 42;
+pub const EZS_LIST_ROWS: usize = 12;
+pub const EZS_WIN_H: i32 =
+    EZS_TABBAR_H + EZS_TOOLBAR_H + EZS_STATUS_H + 32 + EZS_LIST_ROWS as i32 * EZS_ROW_H;
+pub const EZS_WIN_X: i32 = (1920 - EZS_WIN_W) / 2;
+pub const EZS_WIN_Y: i32 = (1080 - EZS_WIN_H) / 2;
+pub const EZS_LIST_X: i32 = EZS_WIN_X + 20;
+pub const EZS_LIST_W: i32 = 640;
+pub const EZS_LIST_Y: i32 = EZS_WIN_Y + EZS_TABBAR_H + EZS_TOOLBAR_H + 16;
+pub const EZS_HELP_X: i32 = EZS_LIST_X + EZS_LIST_W + 22;
+pub const EZS_HELP_W: i32 = EZS_WIN_X + EZS_WIN_W - 20 - EZS_HELP_X;
+
+pub fn ezs_tab_rect(i: usize) -> (i32, i32, i32, i32) {
+    (EZS_WIN_X + 168 + i as i32 * 150, EZS_WIN_Y + 8, 146, EZS_TABBAR_H - 8)
+}
+pub fn ezs_close_rect() -> (i32, i32, i32, i32) {
+    (EZS_WIN_X + EZS_WIN_W - 52, EZS_WIN_Y + 8, 40, 30)
+}
+pub fn ezs_back_rect() -> (i32, i32, i32, i32) {
+    (EZS_WIN_X + 14, EZS_WIN_Y + EZS_TABBAR_H + 10, 34, 34)
+}
+fn ezs_in(r: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+/// First visible row of the list. The view only moves when the selection leaves it, so hovering
+/// rows with the mouse never makes the list jump.
+pub fn ezs_scroll_start(cur: usize, total: usize) -> usize {
+    let rows = EZS_LIST_ROWS;
+    let mut s = EZS_SCROLL.load(Ordering::Relaxed);
+    if total <= rows {
+        s = 0;
+    } else {
+        if cur < s + 1 {
+            s = cur.saturating_sub(1);
+        } else if cur >= s + rows {
+            s = cur + 1 - rows;
+        }
+        s = s.min(total - rows);
+    }
+    EZS_SCROLL.store(s, Ordering::Relaxed);
+    s
+}
+
+/// Connection state for the address bar / help panel: (0 off, 1 connecting, 2 online, text).
+pub fn ezs_status_line() -> (u8, String) {
+    let st = crate::coop::status();
+    match st.mode {
+        crate::coop::COOP_MODE_HOST => (
+            2,
+            match st.peer_count {
+                0 => "Sala abierta · esperando a tu amigo".to_owned(),
+                1 => "Sala abierta · 1 jugador conectado".to_owned(),
+                n => format!("Sala abierta · {n} jugadores conectados"),
+            },
+        ),
+        crate::coop::COOP_MODE_CLIENT if st.peer_count == 0 => (1, "Conectando con la sala...".to_owned()),
+        crate::coop::COOP_MODE_CLIENT => (
+            2,
+            match st.rtt_ms {
+                Some(ms) => format!("Conectado · {ms} ms"),
+                None => "Conectado".to_owned(),
+            },
+        ),
+        _ => (0, "Sin conexión".to_owned()),
+    }
+}
+
+fn ezs_is_avatar_sub(s: SubmenuId) -> bool {
+    matches!(
+        s,
+        SubmenuId::CoopAvatar | SubmenuId::CoopAvatarOutfits | SubmenuId::CoopAvatarHair | SubmenuId::CoopAvatarNpc
+    )
+}
+
+/// Keeps only the Online items of the active tab (0 Sala, 2 Mundo, 3 Prueba) and tidies the
+/// section names. The avatar entry is dropped: it has its own tab.
+fn ezs_filter_tab(items: &mut Vec<MenuItem>, tab: usize) {
+    let mut out = Vec::with_capacity(items.len());
+    let mut section = 0usize;
+    for it in items.drain(..) {
+        if it.is_break {
+            section = if it.label.contains("Opciones de la partida") {
+                2
+            } else if it.label.contains("Prueba") {
+                3
+            } else {
+                0
+            };
+        }
+        if section != tab || matches!(it.action, Action::OpenSub(SubmenuId::CoopAvatar)) {
+            continue;
+        }
+        if it.is_break && tab == 2 {
+            out.push(MenuItem::sep("---Mundo compartido---"));
+            continue;
+        }
+        if it.is_break && tab == 3 {
+            out.push(MenuItem::sep("---Jugador de prueba---"));
+            continue;
+        }
+        if tab == 2 && it.label.starts_with("Ver el nombre de tu amigo") {
+            out.push(MenuItem::sep("---Tu amigo---"));
+        }
+        let mut it = it;
+        if it.label == "Estado de la conexión" {
+            it.right = ItemRight::Tag(ezs_status_line().1);
+        }
+        out.push(it);
+    }
+    *items = out;
+}
+
+/// EzsMenu: clear Spanish names and an explanation for every Online option (shown in the
+/// description box under the menu).
+fn ezs_online_texts(items: &mut [MenuItem]) {
+    for it in items.iter_mut() {
+        let l = it.label.clone();
+        let set = |it: &mut MenuItem, label: &str, desc: &str| {
+            it.label = label.to_owned();
+            it.description = desc.to_owned();
+        };
+        if it.is_break {
+            if l.contains("P2P Co-Op Alpha") {
+                it.label = "---Conexión---".into();
+            } else if l.contains("Nearby LAN Hosts") {
+                let n = l.split('(').nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("0");
+                it.label = format!("---Salas abiertas en tu red ({n})---");
+            } else if l.contains("Co-Op World & Peers") {
+                it.label = "---Opciones de la partida---".into();
+            }
+            continue;
+        }
+        if l.starts_with("Status") {
+            set(it, "Estado de la conexión",
+                "Cómo va el online. Sin conexión: no estás en ninguna sala. Sala abierta: la has creado tú (sale cuántos jugadores hay). Conectando: estás entrando en la sala de tu amigo. Conectado: ya estáis juntos (con el ping en ms).");
+            if let ItemRight::Tag(v) = &mut it.right {
+                *v = v
+                    .replace("Peer(s)", "jugador(es)")
+                    .replace("Peers", "jugadores")
+                    .replace("PEERS", "JUGADORES")
+                    .replace("PEER", "JUGADOR")
+                    .replace("0 Replies — Check Host UDP", "sin respuesta, revisa el puerto");
+            }
+        } else if l.starts_with("Copy LAN IPv4") {
+            let ip = l.split('(').nth(1).map(|r| r.trim_end_matches(')')).unwrap_or("");
+            it.label = format!("Copiar mi IP ({ip})");
+            it.description = "Copia tu IP al portapapeles para pasársela a tu amigo (con Radmin, la tuya empieza por 26.). También se guarda en menyooStuff\\coop_invite.txt.".into();
+        } else if l.starts_with("Copy Global IPv6") {
+            set(it, "Copiar mi IP de internet (IPv6)",
+                "Copia tu dirección IPv6. Solo sirve si los dos tenéis IPv6 en casa; si usáis Radmin, usa la IP que empieza por 26.");
+        } else if l.starts_with("Remote Host") {
+            set(it, "Conectado a",
+                "La IP y el puerto de la sala en la que estás.");
+        } else if l.starts_with("Host Lobby") {
+            set(it, "Crear sala (ser el anfitrión)",
+                "Abre una sala en tu PC (puerto 7788) para que tu amigo entre. Pásale tu IP de Radmin (26.x.x.x). El anfitrión es el que manda: su hora, su clima y, si lo activas, sus NPCs se copian al otro.");
+        } else if l.starts_with("Join by Address") {
+            let last = l.split('(').nth(1).map(|r| r.trim_end_matches("...").trim_end_matches(')')).unwrap_or("");
+            it.label = format!("Unirse por IP (última: {last})");
+            it.description = "Escribe la IP de Radmin del anfitrión con el puerto, por ejemplo 26.123.45.67:7788, y pulsa Enter. Si no pones el puerto se usa el 7788. Ctrl+V para pegar.".into();
+        } else if l.starts_with("Leave / Stop Lobby") {
+            set(it, "Salir / cerrar la sala",
+                "Te desconecta. Si eras el anfitrión, la sala se cierra para todos y tu amigo deja de verte.");
+        } else if l.starts_with("Scan / Refresh") {
+            set(it, "Buscar salas en mi red",
+                "Busca salas abiertas en tu misma red (Wi-Fi, y a veces también por Radmin). Si sale la de tu amigo, entras con un clic sin escribir la IP.");
+        } else if l.starts_with("No LAN Hosts Found") {
+            it.label = "No se ha encontrado ninguna sala".into();
+            it.right = ItemRight::Tag("-".into());
+            it.description = "Todavía no hay salas en tu red. Si tu amigo ya ha creado la sala, entra con 'Unirse por IP' usando su IP de Radmin.".into();
+        } else if let Some(rest) = l.strip_prefix("Join \"") {
+            it.label = format!("Entrar en \"{rest}");
+            it.description = "Entra en esta sala que se ha encontrado en tu red.".into();
+        } else if l.starts_with("Empty World") {
+            set(it, "Mundo vacío (sin tráfico ni peatones)",
+                "Quita los coches y la gente de tu mundo para que solo estéis vosotros dos. Va más fluido y evita que cada uno vea coches y peatones distintos.");
+        } else if l.starts_with("Sync Time & Weather") {
+            set(it, "Misma hora y clima que el anfitrión",
+                "Lo activa el que se une: tu hora y tu clima se copian de los del anfitrión, así los dos veis lo mismo (día o noche, sol o lluvia).");
+        } else if l.starts_with("Share NPCs") {
+            set(it, "Compartir NPCs, tráfico y policía [EXPERIMENTAL]",
+                "Solo el anfitrión: envía al otro la gente, los coches y la policía que hay cerca de los dos, así los dos veis los mismos. Si tu amigo mata o hiere a un NPC, también le pasa al tuyo (y al revés). Si alguien dispara, la gente de alrededor se agacha asustada, y si alguien apunta a una persona, levanta las manos; tu amigo lo ve igual.");
+        } else if l.starts_with("Show 3D Peer Nametags") {
+            set(it, "Ver el nombre de tu amigo encima",
+                "Muestra el nombre y la distancia encima de tu amigo para encontrarle fácil por el mapa.");
+        } else if l.starts_with("Teleport to Peer") {
+            set(it, "Ir hasta mi amigo (teletransporte)",
+                "Te pone al lado de tu amigo al instante. Útil al empezar o si os habéis separado mucho.");
+        } else if l.starts_with("Ride in Peer's Vehicle") {
+            set(it, "Subir a su coche (de copiloto)",
+                "Te sienta de copiloto en el coche que conduce tu amigo. También vale acercarte a menos de 4 m y pulsar F (teclado) o Y (mando). Para bajar, sal del coche como siempre.");
+        }
+    }
+}
+
+/// EzsMenu purple look + switches off persisted Menyoo extras that would otherwise keep running
+/// in the background (quick hotkeys, R3 voice, animal hotkeys, startup preset, plugins).
+fn apply_ezs_profile(cfg: &mut MenyooConfig) {
+    if !ONLINE_ONLY {
+        return;
+    }
+    cfg.rainbow_mode = false;
+    cfg.gradients = true;
+    cfg.thin_line_over_footer = true;
+    cfg.titlebox = Rgba::new(112, 28, 214, 255);
+    cfg.bg = Rgba::new(16, 8, 28, 235);
+    cfg.titletext = Rgba::new(255, 255, 255, 255);
+    cfg.optiontext = Rgba::new(236, 226, 255, 255);
+    cfg.selectedtext = Rgba::new(255, 255, 255, 255);
+    cfg.optionbreaks = Rgba::new(196, 150, 255, 255);
+    cfg.optioncount = Rgba::new(196, 150, 255, 255);
+    cfg.selectionhi = Rgba::new(150, 60, 255, 215);
+    cfg.accent = Rgba::new(178, 92, 255, 255);
+    cfg.category_banners = false;
+    cfg.show_description_bar = true;
+    cfg.quick_hotkeys = false;
+    cfg.npc_animal_attack_hotkey = false;
+    cfg.animal_jump = false;
+    cfg.r3_random_voice = false;
+    cfg.startup_preset_auto_apply = false;
+    cfg.plugins_enabled = false;
+}
+
 /// Truncates a long browser row label cleanly with ASCII `...` so it stays inside the menu column.
 fn truncate_menu_label(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -495,6 +751,10 @@ pub enum SubmenuId {
     PluginCustom(u32),
     Scripts,
     CoopOnline,
+    CoopAvatar,
+    CoopAvatarOutfits,
+    CoopAvatarHair,
+    CoopAvatarNpc,
     VipNightlifeHub,
 }
 
@@ -1318,7 +1578,17 @@ pub enum Action {
     CoopToggleSyncWorld,
     CoopToggleNametags,
     CoopTeleportToPeer,
+    CoopRideWithPeer,
+    CoopToggleWorldShare,
     CoopToggleLoopbackPeer,
+    CoopToggleRecording,
+    CoopToggleReplay,
+    CoopToggleItemEcho,
+    CoopToggleShareLook,
+    CoopToggleShowLooks,
+    CoopResendLook,
+    CoopAvatarEquip(usize),
+    CoopAvatarHairSlot,
     // Wave 10 Community Part 2 (Schema v23 verified RE features)
     TriggerTransformedMeleeAttack,
     ToggleNpcAnimalAttackHotkey,
@@ -2432,7 +2702,8 @@ impl MenyooState {
     }
 
     fn new_in_dir(stuff_dir: PathBuf) -> Self {
-        let cfg = MenyooConfig::load(&stuff_dir);
+        let mut cfg = MenyooConfig::load(&stuff_dir);
+        apply_ezs_profile(&mut cfg);
         let rvas = RvaTable::load(&stuff_dir);
         let favourite_coords = trainer::load_favourites(&stuff_dir);
         let custom_themes = trainer::list_custom_themes(&stuff_dir);
@@ -2976,7 +3247,11 @@ impl MenyooState {
             state.push_toast(
                 "",
                 "",
-                &format!("Menyoo PC (Metro) loaded. Press {key} or RB + Left. (Still not F8!)"),
+                &if ONLINE_ONLY {
+                    format!("{EZS_MENU_NAME} cargado. Pulsa {key} o RB + Izquierda para el menu online.")
+                } else {
+                    format!("Menyoo PC (Metro) loaded. Press {key} or RB + Left. (Still not F8!)")
+                },
                 Duration::from_secs(7),
                 false,
             );
@@ -3112,6 +3387,7 @@ impl MenyooState {
     /// without restarting the game (`Ctrl+F7`).
     pub fn hot_reload_all(&mut self) {
         self.cfg = MenyooConfig::load(&self.stuff_dir);
+        apply_ezs_profile(&mut self.cfg);
         self.rvas = RvaTable::load(&self.stuff_dir);
         self.disable_all_npcs = self.cfg.disable_all_npcs;
         self.disable_all_traffic = self.cfg.disable_all_traffic;
@@ -5052,7 +5328,7 @@ impl MenyooState {
 
     /// Opens the Global Menu Search prompt from any open submenu (`MainMenu` entry, header button, or `Ctrl+F`).
     pub fn trigger_global_menu_search(&mut self) {
-        if !self.is_open || self.text_prompt.is_some() || self.pending_rebind.is_some() {
+        if ONLINE_ONLY || !self.is_open || self.text_prompt.is_some() || self.pending_rebind.is_some() {
             return;
         }
         self.open_text_prompt(TextPromptKind::GlobalMenuSearch);
@@ -5066,9 +5342,12 @@ impl MenyooState {
     /// Exact virtual-canvas (`1920x1080`) rect `(x, y, w, h)` for the clickable animated Magnifying
     /// Glass Search Button inside BOTH Modern Revamp and Classic (including Shop Banner) headers.
     pub fn header_search_button_rect_for(&self, visible_rows: usize) -> (i32, i32, i32, i32) {
+        if ONLINE_ONLY {
+            return (0, 0, 0, 0);
+        }
         const CANVAS_W: i32 = 1920;
         const CANVAS_H: i32 = 1080;
-        const MENU_W: i32 = 384;
+        const MENU_W: i32 = MENU_PANEL_W;
         const ROW_H: i32 = 38;
         const BTN_SIZE: i32 = 34;
 
@@ -5334,7 +5613,7 @@ impl MenyooState {
 
     /// Quick hotkeys usable even while Menyoo is closed (`Alt+H/B/V/T`).
     pub fn run_quick_hotkey(&mut self, code: u8) {
-        if !self.cfg.quick_hotkeys {
+        if ONLINE_ONLY || !self.cfg.quick_hotkeys {
             return;
         }
         let proxy = crate::is_proxy_mode();
@@ -5869,6 +6148,10 @@ impl MenyooState {
         if !self.is_open || !self.cfg.mouse_support {
             return;
         }
+        if ONLINE_ONLY {
+            self.handle_mouse_ezs(cx, cy, left_click, right_click, wheel_delta);
+            return;
+        }
         if wheel_delta > 0 {
             self.nav_up(false);
         } else if wheel_delta < 0 {
@@ -5917,7 +6200,7 @@ impl MenyooState {
         if total == 0 {
             return;
         }
-        let menu_w = 384i32;
+        let menu_w = MENU_PANEL_W;
         let menu_x = (((0.06 + self.cfg.menu_pos_x) * 1920.0).round() as i32)
             .clamp(16, 1920 - menu_w - 16);
         let row_h = 38i32;
@@ -5961,6 +6244,111 @@ impl MenyooState {
             if matches!(items[idx].right, ItemRight::Slider { adjustable: true, .. }) {
                 let dir = if cx < menu_x + menu_w - 75 { -1 } else { 1 };
                 self.nav_left_right(dir, false);
+            } else {
+                self.nav_select(false);
+            }
+        }
+    }
+
+    /// EzsMenu window: tabs, close and back buttons, row hover / click and the wheel.
+    fn handle_mouse_ezs(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        left_click: bool,
+        right_click: bool,
+        wheel_delta: i32,
+    ) {
+        if self.text_prompt.is_some() || self.pending_rebind.is_some() {
+            return;
+        }
+        if wheel_delta > 0 {
+            self.nav_up(false);
+        } else if wheel_delta < 0 {
+            self.nav_down(false);
+        }
+        if right_click {
+            if !self.stack.is_empty() {
+                self.nav_back(false);
+            }
+            return;
+        }
+        let moved = match self.last_mouse_pos {
+            Some((lx, ly)) => (cx - lx).abs() >= 2 || (cy - ly).abs() >= 2,
+            None => true,
+        };
+        if moved {
+            self.last_mouse_pos = Some((cx, cy));
+        }
+        if !left_click && !moved {
+            return;
+        }
+
+        let mut hover = 0usize;
+        for i in 0..EZS_TABS.len() {
+            if ezs_in(ezs_tab_rect(i), cx, cy) {
+                hover = 1 + i;
+            }
+        }
+        if ezs_in(ezs_close_rect(), cx, cy) {
+            hover = 10;
+        }
+        if ezs_in(ezs_back_rect(), cx, cy) && !self.stack.is_empty() {
+            hover = 11;
+        }
+        if EZS_HOVER.swap(hover, Ordering::Relaxed) != hover {
+            self.dirty = true;
+        }
+        if left_click {
+            match hover {
+                1..=4 => {
+                    if self.ezs_tab() != hover - 1 || !self.stack.is_empty() {
+                        sound::play(MenuSound::NavLeftRight);
+                        self.ezs_set_tab(hover - 1);
+                    }
+                    return;
+                }
+                10 => {
+                    self.close_menu();
+                    return;
+                }
+                11 => {
+                    self.nav_back(false);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let items = self.build_items();
+        let total = items.len();
+        if total == 0 {
+            return;
+        }
+        let start = ezs_scroll_start(self.current_op, total);
+        let vis = (total - start).min(EZS_LIST_ROWS) as i32;
+        if cx < EZS_LIST_X
+            || cx >= EZS_LIST_X + EZS_LIST_W
+            || cy < EZS_LIST_Y
+            || cy >= EZS_LIST_Y + vis * EZS_ROW_H
+        {
+            return;
+        }
+        let idx = start + ((cy - EZS_LIST_Y) / EZS_ROW_H) as usize;
+        if idx >= total || items[idx].is_break {
+            return;
+        }
+        if self.current_op != idx {
+            self.current_op = idx;
+            sound::play(MenuSound::NavUpDown);
+            self.dirty = true;
+        }
+        if left_click {
+            if matches!(items[idx].right, ItemRight::Slider { adjustable: true, .. }) {
+                let dir = if cx < EZS_LIST_X + EZS_LIST_W - 90 { -1 } else { 1 };
+                sound::play(MenuSound::NavLeftRight);
+                self.execute(items[idx].action, dir);
+                self.dirty = true;
             } else {
                 self.nav_select(false);
             }
@@ -6061,6 +6449,9 @@ impl MenyooState {
         }
         for (title, sub, body) in crate::scripts::drain_script_toasts() {
             self.push_toast(&title, &sub, &body, Duration::from_secs(4), true);
+        }
+        for (sub, body) in crate::coop_items::drain_toasts() {
+            self.push_toast("EzsMenu", &sub, &body, Duration::from_secs(4), true);
         }
         // Auto-rescan LSC mod slots automatically if player entered a different vehicle while in LSC menu!
         if self.is_open
@@ -6341,6 +6732,22 @@ impl MenyooState {
         if self.current_sub == SubmenuId::MainMenu {
             self.current_op = 0;
         }
+        if ONLINE_ONLY {
+            self.stack.clear();
+            self.global_search_active = false;
+            let target = if EZS_TAB.load(Ordering::Relaxed) == 1 {
+                SubmenuId::CoopAvatar
+            } else {
+                SubmenuId::CoopOnline
+            };
+            if self.current_sub != target {
+                self.current_sub = target;
+                self.current_op = 0;
+            }
+            EZS_HOVER.store(0, Ordering::Relaxed);
+            self.coop_lan_hosts = crate::coop::poll_lan_hosts();
+            self.coop_lan_last_poll = Some(Instant::now());
+        }
         self.clamp_selection(true);
         let now = Instant::now();
         self.search_btn_hovered = false;
@@ -6355,7 +6762,11 @@ impl MenyooState {
             self.push_toast(
                 "",
                 "",
-                "Menyoo DX12 Overlay — Pure-Rust DirectX 12 Mod Menu",
+                if ONLINE_ONLY {
+                    "EzsMenu — Menu online (co-op)"
+                } else {
+                    "Menyoo DX12 Overlay — Pure-Rust DirectX 12 Mod Menu"
+                },
                 Duration::from_secs(7),
                 true,
             );
@@ -6365,7 +6776,7 @@ impl MenyooState {
     }
 
     pub fn close_menu(&mut self) {
-        if self.current_sub == SubmenuId::CoopOnline {
+        if ONLINE_ONLY || self.current_sub == SubmenuId::CoopOnline {
             crate::coop::stop_lan_discovery();
             self.coop_lan_last_poll = None;
         }
@@ -6531,10 +6942,29 @@ impl MenyooState {
         }
         self.using_controller = via_controller;
         let items = self.build_items();
+        let adjustable = items
+            .get(self.current_op)
+            .is_some_and(|it| matches!(it.right, ItemRight::Slider { adjustable: true, .. }));
+        if ONLINE_ONLY && !adjustable {
+            // EzsMenu: left / right (arrows or D-pad) switch browser tabs.
+            let now = Instant::now();
+            {
+                let mut last = EZS_TAB_SWITCH_AT.lock().unwrap_or_else(|e| e.into_inner());
+                if last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(320)) {
+                    return;
+                }
+                *last = Some(now);
+            }
+            let n = EZS_TABS.len();
+            let next = (self.ezs_tab() + if dir < 0 { n - 1 } else { 1 }) % n;
+            sound::play(MenuSound::NavLeftRight);
+            self.ezs_set_tab(next);
+            return;
+        }
         let Some(item) = items.get(self.current_op) else {
             return;
         };
-        if !matches!(item.right, ItemRight::Slider { adjustable: true, .. }) {
+        if !adjustable {
             return;
         }
         sound::play(MenuSound::NavLeftRight);
@@ -6542,7 +6972,69 @@ impl MenyooState {
         self.dirty = true;
     }
 
+    /// EzsMenu: active browser tab (the Avatar pages always count as the Avatar tab).
+    pub fn ezs_tab(&self) -> usize {
+        if ezs_is_avatar_sub(self.current_sub) {
+            1
+        } else {
+            match EZS_TAB.load(Ordering::Relaxed) {
+                1 => 0,
+                t => t.min(EZS_TABS.len() - 1),
+            }
+        }
+    }
+
+    pub fn ezs_can_go_back(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    /// Address shown in the window's address bar, e.g. `ezs://avatar/ropa`.
+    pub fn ezs_address(&self) -> String {
+        let mut s = format!("ezs://{}", EZS_TAB_SLUGS[self.ezs_tab()]);
+        match self.current_sub {
+            SubmenuId::CoopAvatarOutfits => s.push_str("/ropa"),
+            SubmenuId::CoopAvatarHair => s.push_str("/pelo"),
+            SubmenuId::CoopAvatarNpc => s.push_str("/npc"),
+            _ => {}
+        }
+        s
+    }
+
+    /// EzsMenu: opens a browser tab (its first page, history cleared).
+    pub fn ezs_set_tab(&mut self, tab: usize) {
+        let tab = tab.min(EZS_TABS.len() - 1);
+        EZS_TAB.store(tab, Ordering::Relaxed);
+        EZS_SCROLL.store(0, Ordering::Relaxed);
+        let target = if tab == 1 { SubmenuId::CoopAvatar } else { SubmenuId::CoopOnline };
+        let was = self.current_sub;
+        self.stack.clear();
+        self.global_search_active = false;
+        self.current_sub = target;
+        self.current_op = 0;
+        if target == SubmenuId::CoopOnline && was != SubmenuId::CoopOnline {
+            self.coop_lan_hosts = crate::coop::poll_lan_hosts();
+            self.coop_lan_last_poll = Some(Instant::now());
+        }
+        if target == SubmenuId::CoopAvatar {
+            let _ = hook::enqueue(MainThreadCmd::RefreshActivePedMetaType);
+        }
+        self.clamp_selection(true);
+        self.dirty = true;
+    }
+
     fn enter_sub(&mut self, next: SubmenuId) {
+        if ONLINE_ONLY
+            && !matches!(
+                next,
+                SubmenuId::CoopOnline
+                    | SubmenuId::CoopAvatar
+                    | SubmenuId::CoopAvatarOutfits
+                    | SubmenuId::CoopAvatarHair
+                    | SubmenuId::CoopAvatarNpc
+            )
+        {
+            return;
+        }
         if self.stack.len() < 100 {
             self.stack.push((self.current_sub, self.current_op));
         }
@@ -6586,6 +7078,17 @@ impl MenyooState {
         } else if next == SubmenuId::CoopOnline {
             self.coop_lan_hosts = crate::coop::poll_lan_hosts();
             self.coop_lan_last_poll = Some(Instant::now());
+        } else if matches!(next, SubmenuId::CoopAvatar | SubmenuId::CoopAvatarHair) {
+            let _ = hook::enqueue(MainThreadCmd::RefreshActivePedMetaType);
+        } else if next == SubmenuId::CoopAvatarOutfits {
+            let _ = hook::enqueue(MainThreadCmd::RefreshActivePedMetaType);
+            if self.live_outfits.is_empty() {
+                self.rescan_live_outfits(true);
+            }
+        } else if next == SubmenuId::CoopAvatarNpc {
+            if self.live_peds.is_empty() {
+                self.rescan_live_peds(true);
+            }
         } else if next == SubmenuId::VipNightlifeHub {
             if self.atlas_locations.is_empty() && crate::names::location_count() > 0 {
                 self.refresh_wave9_catalogs();
@@ -6673,6 +7176,12 @@ impl MenyooState {
 
     pub fn current_title(&self) -> String {
         match self.current_sub {
+            SubmenuId::MainMenu if ONLINE_ONLY => EZS_MENU_NAME.into(),
+            SubmenuId::CoopOnline if ONLINE_ONLY => EZS_MENU_NAME.into(),
+            SubmenuId::CoopAvatar => "Avatar".into(),
+            SubmenuId::CoopAvatarOutfits => "Ropa predefinida".into(),
+            SubmenuId::CoopAvatarHair => "Pelo y barba".into(),
+            SubmenuId::CoopAvatarNpc => "Usar otro NPC".into(),
             SubmenuId::MainMenu => "MENYOO".into(),
             SubmenuId::Players => "Players".into(),
             SubmenuId::PlayerOptions => "Player Options".into(),
@@ -11645,6 +12154,12 @@ impl MenyooState {
                     &format!("Paste (Ctrl+V) or type LAN IPv4 or [IPv6]:port (up to 64 chars, auto-appends port!). Last: {}", self.cfg.coop_last_peer),
                     true,
                 ));
+                items.push(MenuItem::submenu(
+                    "Personalizar avatar",
+                    SubmenuId::CoopAvatar,
+                    "Elige cómo te ve tu amigo: tu ropa, peinado y personaje se le envían para que vea exactamente tu avatar. Aquí también puedes ponerte ropa predefinida (Jason / Lucía), cambiar de pelo o usar otro NPC.",
+                    true,
+                ));
                 if st.mode != crate::coop::COOP_MODE_OFF {
                     items.push(MenuItem::option(
                         "Leave / Stop Lobby",
@@ -11705,6 +12220,13 @@ impl MenyooState {
                     true,
                 ));
                 items.push(MenuItem::toggle(
+                    "Share NPCs, Traffic & Police (Host) [EXPERIMENTAL]",
+                    crate::coop_world::host_share_enabled(),
+                    Action::CoopToggleWorldShare,
+                    "HOST only: sends the people, cars and police around both players to the other player, whose own traffic, pedestrians and wanted level are switched off while it lasts.",
+                    true,
+                ));
+                items.push(MenuItem::toggle(
                     "Show 3D Peer Nametags (<=10 Hz)",
                     st.show_nametags,
                     Action::CoopToggleNametags,
@@ -11717,13 +12239,281 @@ impl MenyooState {
                     "Safely teleports directly beside your first connected Co-Op peer!",
                     true,
                 ));
-                items.push(MenuItem::toggle(
+                items.push(MenuItem::option(
+                    "Ride in Peer's Vehicle (Passenger)",
+                    Action::CoopRideWithPeer,
+                    "Gets you into a free passenger seat of the car your peer is driving. On their screen you appear sitting in their real car.",
+                    true,
+                ));
+                {
+                    let (recording, secs) = crate::coop::recording_status();
+                    items.push(MenuItem::sep("---Prueba: jugador simulado---"));
+                    items.push(MenuItem::toggle(
+                        &if recording {
+                            format!("Grabando mis movimientos... ({secs:.0} s)")
+                        } else {
+                            "Grabar mis movimientos".to_owned()
+                        },
+                        recording,
+                        Action::CoopToggleRecording,
+                        "Pulsa para empezar a grabar lo que haces (andar, correr, coger un coche, conducir, bajarte...) y otra vez para parar. Máximo 5 minutos. Si no hay sala, se crea sola.",
+                        true,
+                    ));
+                    let replaying = crate::coop::replay_active();
+                    items.push(MenuItem::option(
+                        &if replaying {
+                            "Parar el jugador de prueba".to_owned()
+                        } else if secs > 0.0 && !recording {
+                            format!("Reproducir como jugador de prueba ({secs:.0} s)")
+                        } else {
+                            "Reproducir como jugador de prueba (graba primero)".to_owned()
+                        },
+                        Action::CoopToggleReplay,
+                        "Un jugador falso llamado 'Prueba' repite exactamente lo que grabaste, pasando por la conexión online igual que tu amigo. Sirve para ver y grabar en vídeo cómo se ve el otro jugador. Antes de reproducir, aparta tu coche del sitio donde lo aparcaste al grabar.",
+                        true,
+                    ));
+                    items.push(MenuItem::toggle(
+                        "Probar objetos del suelo yo solo",
+                        crate::coop_items::echo_enabled(),
+                        Action::CoopToggleItemEcho,
+                        "Para probar sin tu amigo: lo que sueltes al suelo (una bolsa con cosas, un arma, una bebida...) te vuelve por la conexión como si lo hubiera soltado otro jugador. Tu original se oculta y en su sitio ves la copia, exactamente lo que vería tu amigo. Pulsa E (o la cruceta derecha del mando) junto a ella para cogerla: recibes lo mismo y el original se borra, igual que pasaría en tu partida cuando tu amigo lo coge. Todo queda apuntado en coop_debug.log.",
+                        true,
+                    ));
+                }
+                if !ONLINE_ONLY { items.push(MenuItem::toggle(
                     "Loopback Test Peer ([::1] IPv6)",
                     st.loopback_active,
                     Action::CoopToggleLoopbackPeer,
                     "Spawns a REAL local [::1] IPv6 UDP test peer orbiting nearby at 20 Hz to test networking & 3D nametags solo!",
                     true,
+                )); }
+                if ONLINE_ONLY {
+                    ezs_online_texts(&mut items);
+                    ezs_filter_tab(&mut items, self.ezs_tab());
+                }
+            }
+
+            SubmenuId::CoopAvatar => {
+                let (lver, mine) = crate::coop::local_look();
+                items.push(MenuItem::sep("---Lo que ve tu amigo---"));
+                items.push(MenuItem::toggle(
+                    "Enviar mi aspecto exacto",
+                    crate::coop::share_my_look(),
+                    Action::CoopToggleShareLook,
+                    "Envía tu personaje y cada prenda que llevas puesta (ropa, peinado, barba, accesorios) para que tu amigo vea exactamente tu avatar. Si lo cambias, se le actualiza solo en un par de segundos. Tu amigo necesita esta misma versión de EzsMenu.",
+                    true,
                 ));
+                items.push(MenuItem::toggle(
+                    "Ver el aspecto real de los demás",
+                    crate::coop::show_peer_looks(),
+                    Action::CoopToggleShowLooks,
+                    "Viste la copia de tu amigo con la ropa y el personaje que él lleva de verdad. Si lo quitas, su copia se queda con la ropa por defecto.",
+                    true,
+                ));
+                items.push(MenuItem::tag(
+                    "Estado",
+                    if lver == 0 {
+                        format!("leyendo tu ropa... | {} con aspecto", crate::coop::peer_look_count())
+                    } else {
+                        format!("{} prendas tuyas | {} con aspecto", mine.parts.len(), crate::coop::peer_look_count())
+                    },
+                    "Cuántas prendas tuyas se envían y de cuántos jugadores has recibido ya su aspecto.",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Reenviar mi aspecto ahora",
+                    Action::CoopResendLook,
+                    "Vuelve a mandar tu aspecto al momento (se manda solo cada 3 segundos y cada vez que cambias algo).",
+                    true,
+                ));
+                items.push(MenuItem::sep("---Cambiar mi aspecto---"));
+                items.push(MenuItem::submenu(
+                    "Ropa predefinida (Jason / Lucía)",
+                    SubmenuId::CoopAvatarOutfits,
+                    "Conjuntos completos del juego para tu personaje: los de Jason si eres Jason y los de Lucía si eres Lucía.",
+                    true,
+                ));
+                items.push(MenuItem::submenu(
+                    "Pelo, color de pelo y barba",
+                    SubmenuId::CoopAvatarHair,
+                    "Cambia tu peinado, el color del pelo, la barba o el bigote.",
+                    true,
+                ));
+                items.push(MenuItem::submenu(
+                    "Usar otro NPC",
+                    SubmenuId::CoopAvatarNpc,
+                    "Juega como otro personaje: el NPC que tengas más cerca o cualquiera de la lista. Tu amigo verá ese personaje.",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Volver a la ropa por defecto",
+                    Action::RestoreDefaultOutfit,
+                    "Te pone la ropa normal de tu personaje.",
+                    true,
+                ));
+            }
+
+            SubmenuId::CoopAvatarOutfits => {
+                let mp = self.effective_active_metaped_type();
+                let want = match mp {
+                    0 => Some("M"),
+                    1 => Some("F"),
+                    _ => None,
+                };
+                let scan_lbl = if self.live_outfits.is_empty() {
+                    "Buscar conjuntos de mi personaje".to_owned()
+                } else {
+                    format!("Volver a buscar ({} encontrados)", self.live_outfits.len())
+                };
+                items.push(MenuItem::option(
+                    &scan_lbl,
+                    Action::ScanLiveOutfits,
+                    "Lee del juego los conjuntos que existen para tu personaje actual (si cambias de personaje, vuelve a buscar).",
+                    true,
+                ));
+                let mut shown = 0usize;
+                for (idx, o) in self.live_outfits.iter().enumerate() {
+                    let g = crate::names::lookup_outfit_gender(o.handle);
+                    if let (Some(w), Some(g)) = (want, g.as_deref())
+                        && g != w
+                        && g != "U"
+                    {
+                        continue;
+                    }
+                    if shown >= 300 {
+                        break;
+                    }
+                    shown += 1;
+                    items.push(MenuItem::option(
+                        &truncate_menu_label(&o.name, 40),
+                        Action::ApplyLiveOutfit(idx),
+                        "Te pone este conjunto completo. Tu amigo lo verá en unos segundos.",
+                        true,
+                    ));
+                }
+                if self.live_outfits.is_empty() {
+                    items.push(MenuItem::tag(
+                        "Buscando conjuntos...",
+                        "-".into(),
+                        "Si no sale nada en unos segundos, pulsa 'Buscar conjuntos de mi personaje'.",
+                        true,
+                    ));
+                }
+            }
+
+            SubmenuId::CoopAvatarHair => {
+                let slot_i = COOP_AVATAR_HAIR_SLOT.load(Ordering::Relaxed) % COOP_AVATAR_HAIR_SLOTS.len();
+                let (slot, slot_lbl) = COOP_AVATAR_HAIR_SLOTS[slot_i];
+                items.push(MenuItem::slider(
+                    "Qué cambiar",
+                    slot_lbl.into(),
+                    Action::CoopAvatarHairSlot,
+                    "Izquierda / derecha: peinado, color de pelo, barba o bigote.",
+                    true,
+                ));
+                let want = match self.effective_active_metaped_type() {
+                    0 => Some("M"),
+                    1 => Some("F"),
+                    _ => None,
+                };
+                let mut shown = 0usize;
+                for (idx, it) in self.wardrobe_items_catalog.iter().enumerate() {
+                    if it.slot != slot {
+                        continue;
+                    }
+                    if let Some(w) = want
+                        && it.gender != w
+                        && it.gender != "U"
+                    {
+                        continue;
+                    }
+                    if shown >= 400 {
+                        break;
+                    }
+                    shown += 1;
+                    items.push(MenuItem::option(
+                        &truncate_menu_label(&it.name, 40),
+                        Action::CoopAvatarEquip(idx),
+                        "Te lo pone al momento. Tu amigo lo verá en unos segundos.",
+                        true,
+                    ));
+                }
+                if shown == 0 {
+                    items.push(MenuItem::tag(
+                        "No hay nada para tu personaje",
+                        "-".into(),
+                        "Este personaje no tiene piezas de este tipo en la lista.",
+                        true,
+                    ));
+                }
+            }
+
+            SubmenuId::CoopAvatarNpc => {
+                items.push(MenuItem::sep("---Rápido---"));
+                items.push(MenuItem::option(
+                    "Convertirme en el NPC más cercano",
+                    Action::BecomeNearestNpc,
+                    "Pasas a ser el peatón que tengas más cerca (su cuerpo y su ropa). Tu amigo verá ese personaje.",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Ponerme el aspecto del NPC más cercano",
+                    Action::TakeNearestNpcAppearance,
+                    "Te pones el aspecto del peatón más cercano pero sigues con los movimientos de tu personaje.",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Copiar la ropa del NPC más cercano",
+                    Action::TakeNearestNpcOutfit,
+                    "Te pones exactamente la ropa que lleva el peatón más cercano.",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Volver a mi personaje",
+                    Action::RestoreOriginalSkin,
+                    "Vuelves a ser tu personaje de siempre.",
+                    true,
+                ));
+                items.push(MenuItem::option(
+                    "Buscar personaje por nombre...",
+                    Action::OpenTextPrompt(TextPromptKind::CustomSkinHash),
+                    "Escribe el nombre de un personaje (o su código 0x...) y pulsa Enter.",
+                    true,
+                ));
+                if self.live_peds.is_empty() {
+                    items.push(MenuItem::tag(
+                        "Cargando la lista de personajes...",
+                        "-".into(),
+                        "Se leen del juego; tarda unos segundos.",
+                        true,
+                    ));
+                }
+                for (title, want) in [
+                    ("---Protagonistas---", crate::names::PedCatalogCategory::Player),
+                    ("---NPCs---", crate::names::PedCatalogCategory::Npc),
+                ] {
+                    let mut first = true;
+                    let mut shown = 0usize;
+                    for (idx, p) in self.live_peds.iter().enumerate() {
+                        if p.category != want {
+                            continue;
+                        }
+                        if shown >= 600 {
+                            break;
+                        }
+                        if first {
+                            items.push(MenuItem::sep(title));
+                            first = false;
+                        }
+                        shown += 1;
+                        items.push(MenuItem::option(
+                            &truncate_menu_label(&p.name, 40),
+                            Action::BecomePlayerSkin(idx),
+                            "Juegas con este personaje. Tu amigo lo verá así.",
+                            true,
+                        ));
+                    }
+                }
             }
 
             SubmenuId::VipNightlifeHub => {
@@ -12628,7 +13418,7 @@ impl MenyooState {
 
     /// Toggles FreeCam via the optional customizable Quick Toggle hotkey while menu is closed.
     pub fn trigger_freecam_toggle_hotkey(&mut self) {
-        if crate::is_proxy_mode() && !hook::is_installed() {
+        if ONLINE_ONLY || crate::is_proxy_mode() && !hook::is_installed() {
             return;
         }
         self.execute(Action::ToggleFreeCam, 0);
@@ -12639,7 +13429,7 @@ impl MenyooState {
     /// Global Waypoint quick hotkey (`F6` = instant warp to active waypoint; `Shift+F6` = open
     /// Menyoo directly into `Waypoint Manager & GPS`). Works even while the menu is closed!
     pub fn trigger_waypoint_hotkey(&mut self, open_manager: bool) {
-        if !self.waypoint_hotkey_f6 {
+        if ONLINE_ONLY || !self.waypoint_hotkey_f6 {
             return;
         }
         if crate::is_proxy_mode() && !hook::is_installed() {
@@ -19129,6 +19919,10 @@ impl MenyooState {
                             Duration::from_secs(6),
                             true,
                         );
+                        // Sala creada: lo siguiente es elegir cómo te verá tu amigo.
+                        if self.current_sub == SubmenuId::CoopOnline {
+                            self.enter_sub(SubmenuId::CoopAvatar);
+                        }
                     }
                     Err(e) => {
                         sound::play(MenuSound::Error);
@@ -19250,6 +20044,34 @@ impl MenyooState {
                 let next = !crate::coop::status().sync_world;
                 crate::coop::set_sync_world(next);
             }
+            Action::CoopToggleShareLook => {
+                crate::coop::set_share_my_look(!crate::coop::share_my_look());
+            }
+            Action::CoopToggleShowLooks => {
+                crate::coop::set_show_peer_looks(!crate::coop::show_peer_looks());
+            }
+            Action::CoopResendLook => {
+                crate::coop::resend_my_look();
+                self.push_toast("Avatar", "Aspecto", "Se vuelve a enviar tu aspecto.", Duration::from_secs(2), true);
+            }
+            Action::CoopAvatarHairSlot => {
+                let n = COOP_AVATAR_HAIR_SLOTS.len() as i32;
+                let d = if step_dir == 0 { 1 } else { step_dir };
+                let cur = COOP_AVATAR_HAIR_SLOT.load(Ordering::Relaxed) as i32;
+                COOP_AVATAR_HAIR_SLOT.store((cur + d).rem_euclid(n) as usize, Ordering::Relaxed);
+                self.current_op = 0;
+            }
+            Action::CoopAvatarEquip(idx) => {
+                if let Some(it) = self.wardrobe_items_catalog.get(idx).cloned()
+                    && hook::enqueue(MainThreadCmd::EquipMetaPedItem {
+                        item_hash: it.item_hash,
+                        var_hash: 0,
+                        nearest_npc: false,
+                    })
+                {
+                    self.push_toast("Avatar", "Puesto", &truncate_menu_label(&it.name, 30), Duration::from_secs(2), true);
+                }
+            }
             Action::CoopToggleNametags => {
                 let next = !crate::coop::status().show_nametags;
                 crate::coop::set_show_nametags(next);
@@ -19278,6 +20100,111 @@ impl MenyooState {
                         false,
                     );
                 }
+            }
+            Action::CoopToggleWorldShare => {
+                let next = !crate::coop_world::host_share_enabled();
+                crate::coop_world::set_host_share(next);
+                let host = crate::coop::current_mode() == crate::coop::COOP_MODE_HOST;
+                self.push_toast(
+                    "P2P Co-Op",
+                    if next { "World Sharing ON" } else { "World Sharing OFF" },
+                    if !host && next {
+                        "Only works on the HOST (the one who pressed Host Lobby)."
+                    } else if next {
+                        "The other player now sees your NPCs, traffic and police."
+                    } else {
+                        "The other player gets their own world back in ~3 s."
+                    },
+                    Duration::from_secs(4),
+                    host || !next,
+                );
+            }
+            Action::CoopRideWithPeer => {
+                if let Some((peer_name, _)) = crate::coop::first_peer_vehicle() {
+                    let _ = hook::enqueue(MainThreadCmd::CoopRideWithPeer);
+                    self.push_toast(
+                        "P2P Co-Op",
+                        "Ride in Peer's Vehicle",
+                        &format!("Getting into {peer_name}'s car as a passenger."),
+                        Duration::from_secs(3),
+                        true,
+                    );
+                } else {
+                    sound::play(MenuSound::Error);
+                    self.push_toast(
+                        "P2P Co-Op",
+                        "No Peer Vehicle",
+                        "Your peer has to be driving a car first.",
+                        Duration::from_secs(3),
+                        false,
+                    );
+                }
+            }
+            Action::CoopToggleRecording => {
+                if crate::coop::recording_status().0 {
+                    let secs = crate::coop::stop_recording();
+                    self.push_toast(
+                        "EzsMenu",
+                        "Grabación terminada",
+                        &{
+                            let (jumps, aim) = crate::coop::recording_stats();
+                            format!("{secs:.0} s grabados ({jumps} saltos, {aim:.0} s apuntando). Ahora: 'Reproducir como jugador de prueba'.")
+                        },
+                        Duration::from_secs(4),
+                        true,
+                    );
+                } else {
+                    match crate::coop::start_recording() {
+                        Ok(()) => self.push_toast(
+                            "EzsMenu",
+                            "Grabando",
+                            "Haz lo que quieras probar y vuelve a pulsar para parar.",
+                            Duration::from_secs(4),
+                            true,
+                        ),
+                        Err(e) => self.push_toast("EzsMenu", "No se pudo grabar", &e, Duration::from_secs(4), false),
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::CoopToggleItemEcho => {
+                if crate::coop_items::echo_enabled() {
+                    crate::coop_items::set_echo(false);
+                    self.push_toast("EzsMenu", "Prueba de objetos", "Desactivada.", Duration::from_secs(3), false);
+                } else {
+                    match crate::coop::ensure_session() {
+                        Ok(()) => {
+                            crate::coop_items::set_echo(true);
+                            self.push_toast(
+                                "EzsMenu",
+                                "Prueba de objetos",
+                                "Suelta algo: tu original se oculta y ves la copia que vería tu amigo. Cógela con E.",
+                                Duration::from_secs(5),
+                                true,
+                            );
+                        }
+                        Err(e) => self.push_toast("EzsMenu", "No se pudo abrir la sala", &e, Duration::from_secs(4), false),
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::CoopToggleReplay => {
+                if crate::coop::replay_active() {
+                    crate::coop::stop_replay();
+                    self.push_toast("EzsMenu", "Prueba parada", "El jugador de prueba se va.", Duration::from_secs(3), false);
+                } else {
+                    match crate::coop::start_replay() {
+                        Ok(secs) => self.push_toast(
+                            "EzsMenu",
+                            "Jugador de prueba",
+                            &format!("Aparece en 2 s donde empezaste a grabar y repite {secs:.0} s."),
+                            Duration::from_secs(5),
+                            true,
+                        ),
+                        Err(e) => self.push_toast("EzsMenu", "No se pudo reproducir", &e, Duration::from_secs(4), false),
+                    }
+                }
+                self.dirty = true;
             }
             Action::CoopToggleLoopbackPeer => {
                 let active = crate::coop::status().loopback_active;

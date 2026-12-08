@@ -715,6 +715,7 @@ pub enum MainThreadCmd {
     CoopLeaveLobby,
     CoopStartLoopbackPeer,
     CoopStopLoopbackPeer,
+    CoopRideWithPeer,
     // Wave 10 Community Part 2 (Schema v23 verified RE features)
     TriggerTransformedMeleeAttack,
     PedVocalize {
@@ -3186,6 +3187,23 @@ static HAS_COOP_SPAWNED_VEHS: AtomicBool = AtomicBool::new(false);
 static COOP_VEH_PINS: Mutex<Vec<(u32, u64, u32)>> = Mutex::new(Vec::new());
 static COOP_VEH_INFLIGHT_PEER: AtomicU32 = AtomicU32::new(0);
 static COOP_VEH_INFLIGHT_TICK: AtomicU64 = AtomicU64::new(0);
+/// Every car creation still on its way: `(peer / world id, tick asked)`. The single latch above
+/// only remembered the LAST request, so with traffic the same car was asked for again on every
+/// frame (several identical copies on one spot that blew each other up, then all but one deleted:
+/// cars popping in and out, and extras left behind when the queue overflowed).
+static COOP_VEH_INFLIGHT_IDS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+fn coop_inflight_has(peer_id: u32, tick: u64) -> bool {
+    COOP_VEH_INFLIGHT_IDS
+        .lock()
+        .is_ok_and(|l| l.iter().any(|(p, t)| *p == peer_id && tick.saturating_sub(*t) < 180))
+}
+
+fn coop_inflight_done(peer_id: u32) {
+    if let Ok(mut l) = COOP_VEH_INFLIGHT_IDS.lock() {
+        l.retain(|(p, _)| *p != peer_id);
+    }
+}
 static COOP_DIAG_VEH_REQ: AtomicU32 = AtomicU32::new(0);
 static COOP_DIAG_VEH_OK: AtomicU32 = AtomicU32::new(0);
 static COOP_DIAG_VEH_FAIL: AtomicU32 = AtomicU32::new(0);
@@ -5970,6 +5988,8 @@ pub fn uninstall() -> Result<(), &'static str> {
     CASH_BOOT_OVERCAP_CHECKED.store(false, Ordering::Relaxed);
     apply_disable_veh_cam_autocenter(h.base, &h.rvas, false);
     let mut coop_despawn = crate::coop::leave_lobby();
+    coop_despawn.extend(take_coop_walk_anchors(|_| true));
+    coop_despawn.extend(take_world_proxies_and_restore(h.base, &h.rvas));
     for veh_ptr in drain_and_clear_coop_veh_pins(h.base, &h.rvas) {
         if veh_ptr > 0x10000 && !coop_despawn.contains(&veh_ptr) {
             coop_despawn.push(veh_ptr);
@@ -6194,6 +6214,7 @@ fn key_down(vk: i32) -> bool {
 const PAD_A: u32 = 0x0004;
 const PAD_B: u32 = 0x0008;
 const PAD_X: u32 = 0x0010;
+const PAD_Y: u32 = 0x0020;
 const PAD_LB: u32 = 0x0400;
 const PAD_RB: u32 = 0x0800;
 const PAD_L3: u32 = 0x1000;
@@ -7012,7 +7033,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
             record_loop_profile_us(PROF_RAINBOMIZER, t0.elapsed().as_micros() as u64);
         }
     }
-    if has_coop && tick % 3 == 0 {
+    if !has_coop && COOP_ITEMS_LIVE.load(Ordering::Relaxed) {
+        coop_items_cleanup(base, &rvas);
+    }
+    if has_coop {
         let pt0 = prof.then(Instant::now);
         step_coop_main_tick(base, &rvas, tick);
         if let Some(t0) = pt0 {
@@ -9844,6 +9868,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::CoopStopLoopbackPeer => {
             crate::coop::stop_loopback_test_peer();
+        }
+        MainThreadCmd::CoopRideWithPeer => {
+            let _ = apply_coop_ride_with_peer(base, rvas);
         }
         MainThreadCmd::TriggerTransformedMeleeAttack => {
             apply_transformed_melee_attack(base, rvas);
@@ -24905,21 +24932,40 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
     let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
         return;
     };
-    if !ped_has_metaped(base, rvas, ped) || rvas.fn_get_ped_metaped_data == 0 {
-        if let Ok(mut g) = INSPECTED_PARTS.lock() {
-            g.clear();
+    let Some((mp_type, parts)) = read_equipped_metaped_parts(base, rvas, ped, false) else {
+        if !ped_has_metaped(base, rvas, ped) || rvas.fn_get_ped_metaped_data == 0 {
+            if let Ok(mut g) = INSPECTED_PARTS.lock() {
+                g.clear();
+            }
+            INSPECTED_PARTS_COUNT.store(0, Ordering::Relaxed);
         }
-        INSPECTED_PARTS_COUNT.store(0, Ordering::Relaxed);
-        return;
-    }
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
         return;
     };
+    INSPECTED_MP_TYPE.store(u32::from(mp_type), Ordering::Relaxed);
+    INSPECTED_PARTS_COUNT.store(parts.len(), Ordering::Relaxed);
+    if let Ok(mut g) = INSPECTED_PARTS.lock() {
+        *g = parts;
+    }
+    INSPECTED_PARTS_SEQ.fetch_add(1, Ordering::Release);
+}
+
+/// Every removable piece `ped` wears `(mp_type, [(category, item, variation)])`. With
+/// `with_grooming`, hair / beard pieces are kept even when their category counts as body.
+fn read_equipped_metaped_parts(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    with_grooming: bool,
+) -> Option<(u8, Vec<trainer::SavedMetaPedPart>)> {
+    if !ped_has_metaped(base, rvas, ped) || rvas.fn_get_ped_metaped_data == 0 {
+        return None;
+    }
+    let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)?;
     let get_mp: extern "system" fn(u32) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_get_ped_metaped_data) as usize) };
     let mp_data = get_mp(ent_id);
     if mp_data <= 0x10000 {
-        return;
+        return None;
     }
     let mut reader = trainer::FastSafeReader::new();
     let count = reader
@@ -24959,7 +25005,10 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
         if rvas.fn_is_base_body_cat != 0 {
             let is_base: extern "system" fn(u32) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_is_base_body_cat) as usize) };
-            if is_base(cat_hash) != 0 {
+            if is_base(cat_hash) != 0
+                && !(with_grooming
+                    && crate::names::lookup_wardrobe_item(item_hash).is_some_and(|w| w.grooming))
+            {
                 continue;
             }
         }
@@ -25022,12 +25071,7 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
             });
         }
     }
-    INSPECTED_MP_TYPE.store(u32::from(mp_type), Ordering::Relaxed);
-    INSPECTED_PARTS_COUNT.store(parts.len(), Ordering::Relaxed);
-    if let Ok(mut g) = INSPECTED_PARTS.lock() {
-        *g = parts;
-    }
-    INSPECTED_PARTS_SEQ.fetch_add(1, Ordering::Release);
+    Some((mp_type, parts))
 }
 
 /// 1-click atomic "Take Nearest NPC's Outfit": captures EVERY live equipped MetaPed clothing
@@ -33782,8 +33826,9 @@ extern "system" fn coop_on_veh_spawned(ctx: *const u64, _a2: u64, veh_ptr: u64) 
     if COOP_VEH_INFLIGHT_PEER.load(Ordering::Relaxed) == peer_id {
         COOP_VEH_INFLIGHT_PEER.store(0, Ordering::Release);
     }
-    if let Ok(mut q) = COOP_SPAWNED_VEHS.try_lock()
-        && q.len() < 32
+    coop_inflight_done(peer_id);
+    if let Ok(mut q) = COOP_SPAWNED_VEHS.lock()
+        && q.len() < 256
     {
         q.push((peer_id, veh_ptr));
         HAS_COOP_SPAWNED_VEHS.store(true, Ordering::Release);
@@ -33799,6 +33844,7 @@ extern "system" fn coop_on_veh_failed(ctx: *const u64, _a2: u64, _a3: u64) {
         if COOP_VEH_INFLIGHT_PEER.load(Ordering::Relaxed) == peer_id {
             COOP_VEH_INFLIGHT_PEER.store(0, Ordering::Release);
         }
+        coop_inflight_done(peer_id);
     } else {
         COOP_VEH_INFLIGHT_PEER.store(0, Ordering::Release);
     }
@@ -33809,6 +33855,9 @@ extern "system" fn coop_on_veh_failed(ctx: *const u64, _a2: u64, _a3: u64) {
 fn drain_and_clear_coop_veh_pins(base: u64, rvas: &RvaTable) -> Vec<u64> {
     COOP_VEH_INFLIGHT_PEER.store(0, Ordering::Release);
     COOP_VEH_INFLIGHT_TICK.store(0, Ordering::Relaxed);
+    if let Ok(mut l) = COOP_VEH_INFLIGHT_IDS.lock() {
+        l.clear();
+    }
     if let Ok(mut pins) = COOP_VEH_PINS.lock() {
         for &mut (_, _, ref mut tok) in pins.iter_mut() {
             if *tok != 0 {
@@ -33940,6 +33989,8 @@ fn apply_coop_leave_lobby(base: u64, rvas: &RvaTable) {
         *p = None;
     }
     let mut to_despawn = crate::coop::leave_lobby();
+    to_despawn.extend(take_coop_walk_anchors(|_| true));
+    to_despawn.extend(take_world_proxies_and_restore(base, rvas));
     for veh_ptr in unconsumed_vehs {
         if veh_ptr > 0x10000 && !to_despawn.contains(&veh_ptr) {
             to_despawn.push(veh_ptr);
@@ -33977,6 +34028,18 @@ fn request_coop_peer_vehicle_spawn(
     let inflight_t = COOP_VEH_INFLIGHT_TICK.load(Ordering::Relaxed);
     if inflight == peer_id && tick.saturating_sub(inflight_t) < 180 {
         return false;
+    }
+    if let Ok(mut l) = COOP_VEH_INFLIGHT_IDS.lock() {
+        l.retain(|(_, t)| tick.saturating_sub(*t) < 180);
+        if l.iter().any(|(p, _)| *p == peer_id) {
+            return false;
+        }
+        // World traffic: a few cars on the way at once, never crowding out a player's own car.
+        if (peer_id & WORLD_VEH_PID_BIT) != 0
+            && l.iter().filter(|(p, _)| (p & WORLD_VEH_PID_BIT) != 0).count() >= 4
+        {
+            return false;
+        }
     }
     if !trainer::vehicle_pool_has_headroom(base, rvas, 5) {
         return false;
@@ -34030,8 +34093,12 @@ fn request_coop_peer_vehicle_spawn(
         coop_noop_cb as *const () as usize as u64,
     ];
     let cb_3: [u64; 4] = [0u64; 4];
+    coop_veh_note_asked(peer_id, veh_model_hash64);
     COOP_VEH_INFLIGHT_PEER.store(peer_id, Ordering::Release);
     COOP_VEH_INFLIGHT_TICK.store(tick, Ordering::Relaxed);
+    if let Ok(mut l) = COOP_VEH_INFLIGHT_IDS.lock() {
+        l.push((peer_id, tick));
+    }
     COOP_DIAG_VEH_REQ.fetch_add(1, Ordering::Relaxed);
     let create_async: extern "system" fn(*const [u64; 4], *const [u64; 4], *const u8, *const [u64; 4]) -> i32 =
         unsafe { std::mem::transmute((base + rvas.rainbo_veh_orig_target) as usize) };
@@ -34056,6 +34123,57 @@ fn request_coop_peer_vehicle_spawn(
         }
     }
     true
+}
+
+/// Peers shown dead: `(peer id, tick of the last try to make the copy fall)`.
+/// `Some(tick)`: they are dead -> `true` when the copy should be made to fall now (first time, or
+/// a second after the last try). `None`: they are alive -> forgets them, `true` if they were dead.
+fn coop_peer_death_mark(peer_id: u32, tick: Option<u64>) -> bool {
+    static DEAD: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    let Ok(mut l) = DEAD.lock() else {
+        return false;
+    };
+    let i = l.iter().position(|e| e.0 == peer_id);
+    match (tick, i) {
+        (Some(t), None) => {
+            if l.len() >= 64 {
+                l.remove(0);
+            }
+            l.push((peer_id, t));
+            true
+        }
+        (Some(t), Some(i)) => {
+            if t.wrapping_sub(l[i].1) >= 60 {
+                l[i].1 = t;
+                true
+            } else {
+                false
+            }
+        }
+        (None, Some(i)) => {
+            l.remove(i);
+            true
+        }
+        (None, None) => false,
+    }
+}
+
+/// Which car model was last asked for each peer (a car that arrives is only theirs if it is still
+/// the model they drive).
+static COOP_VEH_ASKED: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+fn coop_veh_note_asked(peer_id: u32, model: u64) {
+    if let Ok(mut l) = COOP_VEH_ASKED.lock() {
+        l.retain(|e| e.0 != peer_id);
+        if l.len() >= 256 {
+            l.remove(0);
+        }
+        l.push((peer_id, model));
+    }
+}
+
+fn coop_veh_asked_model(peer_id: u32) -> Option<u64> {
+    COOP_VEH_ASKED.lock().ok().and_then(|l| l.iter().find(|e| e.0 == peer_id).map(|e| e.1))
 }
 
 /// Moves a live remote Co-Op entity (`CPed*` or `CVehicle*`) smoothly with O(1) pool liveness check
@@ -34129,6 +34247,175 @@ fn move_coop_entity_smooth(
     true
 }
 
+/// Sets only the heading of a vehicle, keeping its current position and pitch/roll (suspension
+/// and slope stay as local physics left them).
+fn set_coop_vehicle_heading(
+    ent_ptr: u64,
+    cur_up: [f32; 3],
+    cur_pos: [f32; 3],
+    heading_deg: f32,
+    warp: u8,
+) {
+    let rad = heading_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let f0 = [-s, c, 0.0];
+    let ul = (cur_up[0] * cur_up[0] + cur_up[1] * cur_up[1] + cur_up[2] * cur_up[2]).sqrt();
+    let up = if ul > 0.5 && cur_up[2] / ul > 0.5 {
+        [cur_up[0] / ul, cur_up[1] / ul, cur_up[2] / ul]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let dot = f0[0] * up[0] + f0[1] * up[1] + f0[2] * up[2];
+    let mut fwd = [f0[0] - up[0] * dot, f0[1] - up[1] * dot, f0[2] - up[2] * dot];
+    let fl = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
+    if fl < 0.1 {
+        return;
+    }
+    fwd = [fwd[0] / fl, fwd[1] / fl, fwd[2] / fl];
+    let right = [
+        fwd[1] * up[2] - fwd[2] * up[1],
+        fwd[2] * up[0] - fwd[0] * up[2],
+        fwd[0] * up[1] - fwd[1] * up[0],
+    ];
+    let Some(vtable) = trainer::safe_read::<u64>(ent_ptr as usize).filter(|&v| v > 0x10000) else {
+        return;
+    };
+    let Some(set_mat_addr) =
+        trainer::safe_read::<u64>((vtable + 0x170) as usize).filter(|&a| a > 0x10000)
+    else {
+        return;
+    };
+    let mat = trainer::Mat34V {
+        right: [right[0], right[1], right[2], 0.0],
+        forward: [fwd[0], fwd[1], fwd[2], 0.0],
+        up: [up[0], up[1], up[2], 0.0],
+        pos_packed: trainer::pack_sector_pos(cur_pos),
+    };
+    let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
+        unsafe { std::mem::transmute(set_mat_addr as usize) };
+    set_mat(ent_ptr, &mat, 1, warp, 0);
+}
+
+/// Moves a remote Co-Op peer's vehicle without fighting local physics (the old per-tick
+/// SetMatrix with a forced flat basis made parked cars shake):
+/// - big error (> 6 m / 3 m vertical): hard snap like before;
+/// - stopped: dead zone of 0.6 m / 5 deg, gentle velocity pull when outside it;
+/// - moving: drive it with the peer's velocity plus a small position correction.
+fn move_coop_vehicle_smooth(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    target_pos: [f32; 3],
+    target_heading: f32,
+    remote_vel: [f32; 3],
+    fine: bool,
+) -> bool {
+    if veh <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
+        return false;
+    }
+    let Some((_, cur_fwd, cur_up, cur_pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return move_coop_entity_smooth(
+            base,
+            rvas,
+            veh,
+            rvas.vehicle_pool,
+            target_pos,
+            target_heading,
+        );
+    };
+    let ex = target_pos[0] - cur_pos[0];
+    let ey = target_pos[1] - cur_pos[1];
+    let ez = target_pos[2] - cur_pos[2];
+    let eh = (ex * ex + ey * ey).sqrt();
+    // A fast car is a few metres off after any hiccup: let the velocity pull it back instead of
+    // teleporting (a snap at 150 km/h is a visible jump). Parked / slow ones snap at 6 m as before.
+    let move_speed = remote_vel[0].hypot(remote_vel[1]);
+    let snap_at = 6.0 + (move_speed * 0.15).min(9.0);
+    if eh > snap_at || ez.abs() > 3.0 {
+        return move_coop_entity_smooth(
+            base,
+            rvas,
+            veh,
+            rvas.vehicle_pool,
+            target_pos,
+            target_heading,
+        );
+    }
+    let cur_h = (-cur_fwd[0]).atan2(cur_fwd[1]).to_degrees();
+    let mut dh = (cur_h - target_heading).abs() % 360.0;
+    if dh > 180.0 {
+        dh = 360.0 - dh;
+    }
+    let speed = (remote_vel[0] * remote_vel[0] + remote_vel[1] * remote_vel[1]).sqrt();
+    if fine {
+        // Riding inside it: one smooth control from full speed down to a stop (no switch to a
+        // "parked" mode with a dead zone, which jerked when starting / stopping).
+        // Heading: at speed the tyres line the car up with its travel by themselves; slow they
+        // cannot, so below ~6 m/s (and after any big miss) the heading is written firmly.
+        let firm = speed < 6.0 || dh > 15.0;
+        if dh > if firm { 0.4 } else { 0.05 } {
+            set_coop_vehicle_heading(veh, cur_up, cur_pos, target_heading, u8::from(firm));
+        }
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) % 35 == 0 {
+            let after = trainer::read_entity_basis_and_pos(veh, rvas)
+                .map(|(_, f, _, _)| {
+                    let h = (-f[0]).atan2(f[1]).to_degrees();
+                    ((h - target_heading + 540.0).rem_euclid(360.0) - 180.0).abs()
+                })
+                .unwrap_or(-1.0);
+            coop_debug_line(&format!(
+                "copiloto vel={speed:.1} error={eh:.2} dz={ez:.2} giro={dh:.2} tras={after:.2} copia={cur_h:.1} red={target_heading:.1} firme={}",
+                u8::from(firm)
+            ));
+        }
+        // Stopped on its spot: leave it settled on its wheels.
+        if speed < 0.15 && eh < 0.08 && ez.abs() < 0.5 {
+            return true;
+        }
+        let gain = 2.5;
+        let clamp = |v: f32| v.clamp(-6.0, 6.0);
+        let vz = if ez.abs() > 0.5 { remote_vel[2] + clamp(ez) } else { remote_vel[2] };
+        set_entity_velocity_native(
+            base,
+            rvas,
+            veh,
+            [remote_vel[0] + clamp(ex * gain), remote_vel[1] + clamp(ey * gain), vz],
+        );
+        return true;
+    }
+    if speed < 0.8 {
+        // Parked / nearly stopped: leave it alone inside the dead zone so it settles on its wheels.
+        if dh > 5.0 {
+            set_coop_vehicle_heading(veh, cur_up, cur_pos, target_heading, 1);
+            set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, 0.0]);
+        } else if eh > 0.6 {
+            let k = (eh * 1.5).min(5.0) / eh;
+            set_entity_velocity_native(base, rvas, veh, [ex * k, ey * k, 0.0]);
+        }
+        return true;
+    }
+    // Moving: follow the car's own smooth velocity, correcting position error over ~0.4 s.
+    // Heading first: the matrix write resets physics, the velocity below re-applies motion.
+    // `fine` (we ride inside it, updated every frame): the heading is put on the smooth curve
+    // every frame (no 1-degree steps that turn in jerks) without a warp, so the ride and our
+    // camera turn steadily.
+    if dh > 4.0 {
+        set_coop_vehicle_heading(veh, cur_up, cur_pos, target_heading, 1);
+    }
+    let gain = 2.0;
+    let lim = 8.0 + speed * 0.2;
+    let clamp = |v: f32| v.clamp(-lim, lim);
+    let vz = if ez.abs() > 0.5 { remote_vel[2] + clamp(ez) } else { remote_vel[2] };
+    set_entity_velocity_native(
+        base,
+        rvas,
+        veh,
+        [remote_vel[0] + clamp(ex * gain), remote_vel[1] + clamp(ey * gain), vz],
+    );
+    true
+}
+
 /// Syncs a remote Co-Op peer's held weapon on change only (100% scrThread-free & hash-validated).
 fn sync_coop_peer_weapon(base: u64, rvas: &RvaTable, peer_ped: u64, weapon_hash: u32) -> u32 {
     if peer_ped <= 0x10000 {
@@ -34152,8 +34439,8 @@ fn sync_coop_peer_weapon(base: u64, rvas: &RvaTable, peer_ped: u64, weapon_hash:
             return weapon_hash;
         }
     }
-    let _ = arm_ped_with_weapon(base, rvas, peer_ped, weapon_hash);
-    weapon_hash
+    // Not armed (its model still loading...): 0, so it is tried again shortly.
+    if arm_ped_with_weapon(base, rvas, peer_ped, weapon_hash) { weapon_hash } else { 0 }
 }
 
 fn apply_coop_start_loopback_peer(base: u64, rvas: &RvaTable) {
@@ -34191,6 +34478,19 @@ fn spawn_coop_peer_ped(
     } else {
         0x3F_FFFF
     };
+    // The peer's own model (e.g. the other protagonist) is not streamed in by anything else: ask for
+    // it once (the request is kept, so it stays loaded) and use the local model until it arrives.
+    static COOP_MODEL_REQUESTED: AtomicU32 = AtomicU32::new(0x3F_FFFF);
+    if (mid & 0x3F_FFFF) != 0x3F_FFFF
+        && is_loaded(mid) == 0
+        && rvas.fn_request_model_by_id != 0
+        && COOP_MODEL_REQUESTED.swap(mid, Ordering::Relaxed) != mid
+    {
+        let mut token: u32 = 0;
+        let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+        req(&mut token, mid);
+    }
     if (mid & 0x3F_FFFF) == 0x3F_FFFF || is_loaded(mid) == 0 {
         let local_hash = read_entity_model_hash64(local_ped);
         let fallback_hash = if local_hash != 0 {
@@ -34236,6 +34536,27 @@ fn spawn_coop_peer_ped(
             unsafe { std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize) };
         rand_var(new_ped, 0, 0);
     }
+    // Same as `finish_ped_spawn_now`: put the proxy into the world and dress its MetaPed, or the
+    // peer exists only in the pool (nametag shows, body never drawn - an invisible ghost).
+    if rvas.fn_add_ped_to_world != 0 {
+        let add_world: extern "system" fn(u64, u32, u32, u32, u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_world) as usize) };
+        add_world(new_ped, 0, 0, 0, 0, 0);
+    }
+    if ped_has_metaped(base, rvas, new_ped) {
+        let local_model_id = trainer::safe_read::<u64>((local_ped + 0x20) as usize)
+            .filter(|&mi| mi > 0x10000)
+            .and_then(|mi| trainer::safe_read::<u32>((mi + 0x5c) as usize))
+            .unwrap_or(0);
+        let preferred_oh = if local_model_id != 0 && (local_model_id & 0x3F_FFFF) == (mid & 0x3F_FFFF) {
+            trainer::safe_read::<u32>((local_ped + rvas.ped_entity_id) as usize)
+                .map(|peid| read_active_ped_outfit_state(base, rvas, peid).1)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let _ = apply_metaped_outfit_for_ped(base, rvas, new_ped, preferred_oh);
+    }
     if rvas.fn_reset_entity_alpha != 0 {
         let reset_alpha: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
@@ -34256,12 +34577,500 @@ fn spawn_coop_peer_ped(
     new_ped
 }
 
+/// The copy's model is not the one the peer uses, and theirs is loaded here (asked for once if
+/// not), so a new copy would really get it.
+fn coop_copy_needs_new_body(base: u64, rvas: &RvaTable, want: u64, proxy: u64) -> bool {
+    if want == 0 || rvas.fn_is_model_loaded_by_id == 0 {
+        return false;
+    }
+    let have = read_entity_model_hash64(proxy);
+    if have == 0 || have == want {
+        return false;
+    }
+    let mid = resolve_model_id_any(base, rvas, want);
+    if (mid & 0x3F_FFFF) == 0x3F_FFFF {
+        return false;
+    }
+    let is_loaded: extern "system" fn(u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_is_model_loaded_by_id) as usize) };
+    if is_loaded(mid) != 0 {
+        return true;
+    }
+    static REQUESTED: AtomicU32 = AtomicU32::new(0x3F_FFFF);
+    if rvas.fn_request_model_by_id != 0 && REQUESTED.swap(mid, Ordering::Relaxed) != mid {
+        let mut token: u32 = 0;
+        let req: extern "system" fn(*mut u32, u32) -> *mut u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+        req(&mut token, mid);
+    }
+    false
+}
+
+/// Which look each copy wears: `(peer_id, copy ped, look version put on, tick the copy was first seen)`.
+static COOP_LOOK_APPLIED: Mutex<Vec<(u32, u64, u32, u64)>> = Mutex::new(Vec::new());
+
+/// Dresses a peer's copy with the look they sent: takes off what they do not wear, then puts on
+/// each of their pieces (same streaming queue the wardrobe uses, pinned to the copy).
+fn step_coop_peer_look(base: u64, rvas: &RvaTable, tick: u64, peer_id: u32, proxy: u64) {
+    if !crate::coop::show_peer_looks() {
+        return;
+    }
+    let Some((ver, look)) = crate::coop::peer_look(peer_id) else {
+        return;
+    };
+    if look.parts.is_empty() {
+        return;
+    }
+    let Ok(mut applied) = COOP_LOOK_APPLIED.try_lock() else {
+        return;
+    };
+    let idx = match applied.iter().position(|e| e.0 == peer_id) {
+        Some(i) if applied[i].1 == proxy => i,
+        Some(i) => {
+            applied[i] = (peer_id, proxy, 0, tick);
+            i
+        }
+        None => {
+            applied.push((peer_id, proxy, 0, tick));
+            applied.len() - 1
+        }
+    };
+    // Already wearing it, or the copy is brand new (its own default outfit is still going on).
+    if applied[idx].2 == ver || tick.saturating_sub(applied[idx].3) < 60 {
+        return;
+    }
+    // Not mixed with clothes the menu is putting on someone right now.
+    if HAS_METAPED_WORK.load(Ordering::Relaxed) || !ped_has_metaped(base, rvas, proxy) {
+        return;
+    }
+    let keep: Vec<u32> = look.parts.iter().map(|p| p[0]).collect();
+    let removed = coop_remove_other_categories(base, rvas, proxy, &keep);
+    let mut queued = 0usize;
+    if let Ok(mut q) = METAPED_ITEM_QUEUE.lock() {
+        for p in &look.parts {
+            if p[1] == 0 || q.len() >= 128 {
+                continue;
+            }
+            q.push_back(QueuedMetaPedItem {
+                item_hash: p[1],
+                var_hash: p[2],
+                nearest_npc: true,
+                target_ped: proxy,
+                force_stack: false,
+            });
+            queued += 1;
+        }
+        METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+        HAS_METAPED_WORK.store(true, Ordering::Release);
+    }
+    applied[idx].2 = ver;
+    coop_debug_line(&format!(
+        "aspecto: copia vestida ({queued} piezas, {removed} quitadas)"
+    ));
+}
+
+/// Takes off the copy's wearable categories that are not in `keep` (never body parts).
+fn coop_remove_other_categories(base: u64, rvas: &RvaTable, ped: u64, keep: &[u32]) -> usize {
+    if rvas.fn_get_ped_metaped_data == 0
+        || rvas.fn_is_base_body_cat == 0
+        || rvas.fn_metaped_remove_categories == 0
+    {
+        return 0;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return 0;
+    };
+    let get_mp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_metaped_data) as usize) };
+    let mp_data = get_mp(ent_id);
+    if mp_data <= 0x10000 {
+        return 0;
+    }
+    let is_base_body: extern "system" fn(u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_is_base_body_cat) as usize) };
+    let mut reader = trainer::FastSafeReader::new();
+    let count = reader
+        .read::<u32>((mp_data + 0x160) as usize)
+        .unwrap_or(0)
+        .min(256);
+    let mut cats = Vec::<u32>::new();
+    for i in 0..count {
+        let Some(chunk) = reader.read::<u64>((mp_data + 0x168 + u64::from(i / 3) * 8) as usize)
+        else {
+            break;
+        };
+        if chunk <= 0x10000 {
+            continue;
+        }
+        let Some(asset) = reader.read::<u64>((chunk + u64::from(i % 3) * 0x28) as usize) else {
+            continue;
+        };
+        if asset <= 0x10000 {
+            continue;
+        }
+        let Some(cat) = reader.read::<u32>((asset + 0x54) as usize) else {
+            continue;
+        };
+        if cat != 0
+            && !keep.contains(&cat)
+            && is_base_body(cat) == 0
+            && !is_protected_base_body_cat(rvas, cat)
+            && !cats.contains(&cat)
+        {
+            cats.push(cat);
+        }
+    }
+    if cats.is_empty() {
+        return 0;
+    }
+    #[repr(C)]
+    struct CatSlice16 {
+        ptr: *const u32,
+        count: u32,
+        _pad: u32,
+    }
+    let slice = CatSlice16 {
+        ptr: cats.as_ptr(),
+        count: cats.len() as u32,
+        _pad: 0,
+    };
+    let remove_cats: extern "system" fn(u64, *const CatSlice16, *mut u8, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_metaped_remove_categories) as usize) };
+    remove_cats(ped, &slice, std::ptr::null_mut(), 0x1d);
+    cats.len()
+}
+
+/// Walk-sync for on-foot Co-Op peers: an invisible "anchor" ped sits exactly on the peer's synced
+/// position (moved by `SetMatrix` like the proxy used to be) and the visible proxy follows it with
+/// `TASK_FOLLOW_TO_OFFSET_OF_ENTITY`, so it walks / runs / sprints with the game's own animations
+/// instead of sliding. `task_tick == 0` means the follow task must be given (again).
+#[derive(Clone, Copy)]
+struct CoopWalkAnchor {
+    peer_id: u32,
+    anchor: u64,
+    proxy: u64,
+    task_tick: u64,
+    mbr: f32,
+    /// Consecutive walk-sync steps (10 Hz) the proxy has been too far from the peer.
+    err_steps: u32,
+    /// Peer stands still and the proxy is parked on its spot with no follow task (a follow task
+    /// on top of its own leader keeps turning the ped, which looked like shaking).
+    idle: bool,
+    /// Smoothed peer ground speed (the sender's per-frame velocity is noisy).
+    spd: f32,
+    /// Proxy position at the previous step, to tell "behind but walking" from "stuck".
+    prev_proxy: [f32; 3],
+    /// One gait faster while catching up (with hysteresis).
+    boost: bool,
+    /// Gait from their speed alone (1 walk, 2 run, 3 sprint), before any catch-up step.
+    gait: u8,
+    /// When the follow task was last given (each new one restarts the walk cycle).
+    task_at: Option<Instant>,
+    /// Previous walk-sync step, for real time between steps.
+    step_at: Option<Instant>,
+    /// Seconds the copy has stood still while they move.
+    stuck_s: f32,
+}
+
+/// Gait for a walking copy from the peer's smoothed speed: 1 walk, 2 run, 3 sprint (the game's
+/// own move blend ratios, each with its real animation and pace). Hysteresis between gaits, since
+/// every change restarts the follow task. Returns (gait from speed, gait to use, catching up):
+/// one gait faster while clearly behind them, until nearly caught up.
+fn coop_walk_gait(prev: u8, speed: f32, behind: f32, boost: bool) -> (u8, u8, bool) {
+    let mut g = prev.clamp(1, 3);
+    while g < 3 && speed > if g == 1 { 3.4 } else { 6.2 } {
+        g += 1;
+    }
+    while g > 1 && speed < if g == 2 { 2.6 } else { 5.4 } {
+        g -= 1;
+    }
+    let boost = if boost { behind > 0.7 } else { behind > 2.2 };
+    (g, if boost { (g + 1).min(3) } else { g }, boost)
+}
+
+static COOP_WALK_ANCHORS: Mutex<Vec<CoopWalkAnchor>> = Mutex::new(Vec::new());
+
+/// Removes the anchors `pred` picks and returns their peds for `despawn_coop_entities`.
+fn take_coop_walk_anchors(pred: impl Fn(&CoopWalkAnchor) -> bool) -> Vec<u64> {
+    let Ok(mut list) = COOP_WALK_ANCHORS.lock() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    list.retain(|a| {
+        if pred(a) {
+            if a.anchor > 0x10000 {
+                out.push(a.anchor);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    out
+}
+
+/// The peer's proxy lost its tasks (seated, detached, cleared): give the follow task again.
+fn reset_coop_walk_task(peer_id: u32) {
+    if let Ok(mut list) = COOP_WALK_ANCHORS.try_lock()
+        && let Some(a) = list.iter_mut().find(|a| a.peer_id == peer_id)
+    {
+        a.task_tick = 0;
+    }
+}
+
+/// `TASK_FOLLOW_TO_OFFSET_OF_ENTITY` toward `leader` itself (offset 0) with a chosen move blend
+/// ratio (1 walk, 2 run, 3 sprint) and stopping range.
+fn issue_coop_follow_task(base: u64, rvas: &RvaTable, ped: u64, leader: u64, mbr: f32, stop_range: f32) -> bool {
+    if rvas.fn_task_follow_to_offset == 0
+        || ped < 0x10000
+        || leader < 0x10000
+        || ped == leader
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, leader)
+    {
+        return false;
+    }
+    let (Some(ped_h), Some(ldr_h)) = (
+        get_entity_script_handle(base, rvas, ped),
+        get_entity_script_handle(base, rvas, leader),
+    ) else {
+        return false;
+    };
+    let off_v = trainer::Vec4A([0.0, 0.0, 0.0, 0.0]);
+    // SAFETY: same verified 8-arg signature as `issue_task_follow_offset`.
+    let task_follow: extern "system" fn(
+        *const trainer::ScriptHandle,
+        *const trainer::ScriptHandle,
+        *const trainer::Vec4A,
+        f32,
+        i32,
+        f32,
+        u8,
+        u8,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_task_follow_to_offset) as usize) };
+    task_follow(&ped_h, &ldr_h, &off_v, mbr, -1, stop_range, 1, 0);
+    true
+}
+
+/// Moves an on-foot peer's proxy by walking it after its anchor. Returns `false` when the anchor
+/// is not there (yet), so the caller falls back to moving the proxy directly.
+fn step_coop_walk_sync(
+    base: u64,
+    rvas: &RvaTable,
+    peer: &crate::coop::RemotePeerRenderState,
+    proxy: u64,
+    local_ped: u64,
+    tick: u64,
+) -> bool {
+    if rvas.fn_task_follow_to_offset == 0
+        || rvas.fn_get_script_handle_for_entity == 0
+        || proxy <= 0x10000
+    {
+        return false;
+    }
+    let Ok(mut list) = COOP_WALK_ANCHORS.try_lock() else {
+        return false;
+    };
+    let idx = list.iter().position(|a| a.peer_id == peer.peer_id);
+    let alive = idx.is_some_and(|i| {
+        let a = list[i].anchor;
+        a > 0x10000 && a != proxy && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, a)
+    });
+    let mut entry = if alive {
+        list[idx.unwrap_or(0)]
+    } else {
+        // The other player's first anchor is made at once (until then the copy can only slide).
+        // Remakes, and NPC copies, at most about once a second, staggered by id so several do not
+        // all make theirs on the same frame. Two ticks wide: players' copies run this on even
+        // ticks only, so a single tick would never come for an odd id (no anchor ever: a copy
+        // gliding without any walk animation).
+        let first = idx.is_none() && peer.peer_id & WORLD_WALK_PID_BIT == 0;
+        if !first && (tick + u64::from(peer.peer_id)) % 60 > 1 {
+            return false;
+        }
+        let anchor = spawn_coop_peer_ped(
+            base,
+            rvas,
+            local_ped,
+            0,
+            peer.interp_pos,
+            peer.interp_heading_deg,
+        );
+        if anchor <= 0x10000 {
+            return false;
+        }
+        if rvas.fn_set_entity_alpha != 0 {
+            let set_alpha: extern "system" fn(u64, u32, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+            set_alpha(anchor, 0, 0);
+        }
+        // Ghost anchor: no collision (the proxy must be able to stand exactly on it) and frozen
+        // physics so it does not fall through the floor; SetMatrix still moves it.
+        if rvas.fn_set_entity_collision != 0 {
+            let set_col: extern "system" fn(u64, u8, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+            set_col(anchor, 0, 1, 1);
+        }
+        if rvas.fn_phys_freeze != 0 {
+            let freeze: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+            freeze(anchor);
+        }
+        let e = CoopWalkAnchor {
+            peer_id: peer.peer_id,
+            anchor,
+            proxy: 0,
+            task_tick: 0,
+            mbr: 0.0,
+            err_steps: 0,
+            idle: false,
+            spd: 0.0,
+            prev_proxy: [0.0; 3],
+            boost: false,
+            gait: 1,
+            task_at: None,
+            step_at: None,
+            stuck_s: 0.0,
+        };
+        match idx {
+            Some(i) => list[i] = e,
+            None => list.push(e),
+        }
+        e
+    };
+
+    // Keep the anchor invisible (a spawn fade-in could bring its alpha back).
+    if alive && tick % 60 == 0 && rvas.fn_set_entity_alpha != 0 {
+        let set_alpha: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+        set_alpha(entry.anchor, 0, 0);
+    }
+    let now = Instant::now();
+    let dt = entry.step_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.5));
+    entry.step_at = Some(now);
+    // Smoothed peer speed; hysteresis so idle sway does not toggle between parked and walking.
+    let raw_speed = peer.vel[0].hypot(peer.vel[1]);
+    entry.spd += (raw_speed - entry.spd) * 0.35;
+    let speed = entry.spd;
+    let proxy_pos = trainer::read_entity_basis_and_pos(proxy, rvas).map(|b| b.3);
+    let err = proxy_pos.map_or(0.0, |pp| (peer.interp_pos[0] - pp[0]).hypot(peer.interp_pos[1] - pp[1]));
+    // How fast the copy really moves, to catch it standing still while they walk.
+    let copy_speed = match proxy_pos {
+        Some(pp) if dt > 0.0 => (pp[0] - entry.prev_proxy[0]).hypot(pp[1] - entry.prev_proxy[1]) / dt,
+        _ => speed,
+    };
+    if let Some(pp) = proxy_pos {
+        entry.prev_proxy = pp;
+    }
+    // Parked (no task) only once they stand still and it is on their spot: if they stopped a
+    // metre or more away it walks there (sliding there looked like floating).
+    let stopped = if entry.idle { speed < 0.8 && err < 1.5 } else { speed < 0.35 && err < 0.8 };
+
+    // The anchor is the peer's synced position, led ahead while moving: always well past the
+    // follow task's stopping range, or the task "arrives" and stops the copy every few steps.
+    let mut anchor_pos = peer.interp_pos;
+    // How far behind (+) or ahead (-) of them the copy is, along their direction.
+    let mut behind = 0.0f32;
+    if !stopped && speed > 0.35 && raw_speed > 0.1 {
+        let lead = 1.5 + 0.35 * raw_speed.min(9.0);
+        let k = lead / raw_speed;
+        anchor_pos[0] += peer.vel[0] * k;
+        anchor_pos[1] += peer.vel[1] * k;
+        if let Some(pp) = proxy_pos {
+            let (ex, ey) = (peer.interp_pos[0] - pp[0], peer.interp_pos[1] - pp[1]);
+            if ex.hypot(ey) < 6.0 {
+                anchor_pos[0] += ex;
+                anchor_pos[1] += ey;
+                behind = (ex * peer.vel[0] + ey * peer.vel[1]) / raw_speed;
+            }
+        }
+    }
+    let _ = move_coop_entity_smooth(
+        base,
+        rvas,
+        entry.anchor,
+        rvas.ped_pool,
+        anchor_pos,
+        peer.interp_heading_deg,
+    );
+
+    // Where the copy stands is corrected every frame from their position (`coop_track_peer`);
+    // this keeps the follow task running so it walks / runs with the game's animations, and parks
+    // it (no task) while they stand still.
+    if stopped {
+        if !entry.idle {
+            coop_clear_ped_tasks(base, rvas, proxy);
+            entry.idle = true;
+            entry.task_tick = 0;
+        }
+        entry.stuck_s = 0.0;
+        entry.boost = false;
+        if let Some(slot) = list.iter_mut().find(|a| a.peer_id == entry.peer_id) {
+            *slot = entry;
+        }
+        return true;
+    }
+    entry.idle = false;
+
+    // Gait: walk, run or sprint like them (one faster while clearly behind). Only these three:
+    // the in-between values gave no animation of their own, and every change restarts the task.
+    let (gait, use_gait, boost) = coop_walk_gait(entry.gait, speed, behind, entry.boost);
+    entry.gait = gait;
+    entry.boost = boost;
+    let mbr = f32::from(use_gait);
+    let since_task = entry.task_at.map_or(f32::INFINITY, |t| now.duration_since(t).as_secs_f32());
+
+    // Stuck: it stands while they move (the task ended, or something blocks it).
+    if speed > 0.8 && copy_speed < 0.3 {
+        entry.stuck_s += dt;
+    } else {
+        entry.stuck_s = 0.0;
+    }
+    if entry.stuck_s > 1.2 && err > 1.5 {
+        coop_dbg_note("desatascar");
+        let _ = move_coop_entity_smooth(base, rvas, proxy, rvas.ped_pool, peer.interp_pos, peer.interp_heading_deg);
+        entry.stuck_s = 0.0;
+        entry.task_tick = 0;
+    }
+    let stalled = entry.stuck_s > 0.35 && since_task > 0.5;
+    if stalled {
+        coop_dbg_note("reanudar");
+    }
+    let gait_change = (mbr - entry.mbr).abs() > 0.1 && since_task > 0.5;
+    let need_task = entry.proxy != proxy
+        || entry.task_tick == 0
+        || stalled
+        || gait_change
+        || since_task > 20.0;
+    if need_task && issue_coop_follow_task(base, rvas, proxy, entry.anchor, mbr, 0.5) {
+        if gait_change {
+            coop_dbg_note(match use_gait {
+                1 => "paso-andar",
+                2 => "paso-correr",
+                _ => "paso-sprint",
+            });
+        }
+        entry.proxy = proxy;
+        entry.task_tick = tick.max(1);
+        entry.task_at = Some(now);
+        entry.mbr = mbr;
+        entry.stuck_s = 0.0;
+    }
+    if let Some(slot) = list.iter_mut().find(|a| a.peer_id == entry.peer_id) {
+        *slot = entry;
+    }
+    true
+}
+
 /// Main-thread tick pump for Experimental IPv6 / UDP P2P Free-Roam Co-Op (`0.00 ms` when OFF,
 /// called at 20 Hz matching UDP TX/RX rate, `< 0.35 ms` avg when connected!).
 fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // Only sample camera for 3D nametags at ~10 Hz (matching 100 ms nametag redraw gate!) when peers exist!
-    if tick % 6 == 0
-        && crate::coop::should_draw_nametags()
+    static TAG_CTX_SET: AtomicBool = AtomicBool::new(false);
+    if !TAG_CTX_SET.swap(true, Ordering::Relaxed) {
+        crate::coop::set_tag_context(base, Arc::new(rvas.clone()));
+    }
+    if crate::coop::should_draw_nametags()
         && let Some((cr, cf, cu, cp)) = trainer::read_camera_mat34(base, rvas)
     {
         let vfov = read_live_camera_vfov_deg(base, rvas);
@@ -34340,6 +35149,22 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     let ped_model = CACHED_COOP_PED_MODEL.load(Ordering::Relaxed);
+    // Our look (body + every worn piece) for the others' copy of us: read every ~1.5 s, not
+    // while the menu is still putting clothes on someone (half dressed).
+    if tick % 50 == 7
+        && crate::coop::share_my_look()
+        && !HAS_METAPED_WORK.load(Ordering::Relaxed)
+        && let Some((_, parts)) = read_equipped_metaped_parts(base, rvas, ped, true)
+        && !parts.is_empty()
+    {
+        crate::coop::set_local_look(crate::coop::CoopLook {
+            model: ped_model,
+            parts: parts
+                .iter()
+                .map(|p| [p.category_hash, p.item_hash, p.var_hash])
+                .collect(),
+        });
+    }
     static CACHED_COOP_VEH_PTR: AtomicU64 = AtomicU64::new(0);
     static CACHED_COOP_VEH_MODEL: AtomicU64 = AtomicU64::new(0);
     let cur_veh = read_current_vehicle(base, rvas);
@@ -34378,6 +35203,26 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let minute = (hm & 0xFF).min(59) as u8;
     let weather_id = CACHED_COOP_WEATHER.load(Ordering::Relaxed);
 
+    let armed = weapon_hash != 0 && weapon_hash != rvas.weapon_unarmed_human;
+    let trigger = crate::real_key_down(0x01) || COOP_LL_LMB.load(Ordering::Relaxed) || pad_rt();
+    let shooting = coop_local_shoot_latch(!in_vehicle && armed && trigger);
+    // We attack (fire, hit, run over): damage done to the host's NPC copies now is ours to send.
+    if trigger || (in_vehicle && vel[0].hypot(vel[1]) > 3.0) {
+        COOP_LOCAL_ATTACK_MS.store(coop_now_ms().max(1), Ordering::Relaxed);
+    }
+    let aiming = !in_vehicle
+        && (crate::real_key_down(0x02)
+            || COOP_LL_RMB.load(Ordering::Relaxed)
+            || pad_lt()
+            || is_player_aiming_live(base, rvas, ped));
+    let gun = !in_vehicle && armed && coop_weapon_shoots(weapon_hash);
+    let shots = coop_local_shots(base, rvas, gun, gun && trigger);
+    // Where our crosshair is (what a shot hits): the others' copy of us aims and fires there.
+    let aim_point = if !in_vehicle && armed && (aiming || shooting) {
+        coop_local_aim_point(base, rvas, ped)
+    } else {
+        None
+    };
     let local_frame = crate::coop::LocalCoopFrame {
         ped_model,
         pos,
@@ -34391,13 +35236,73 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         weather_id,
         hour,
         minute,
+        riding_peer: in_vehicle && COOP_LOCAL_RIDING.load(Ordering::Relaxed),
+        aiming,
+        jumping: coop_local_jump_latch(!in_vehicle, pos[2], vel[2]),
+        shooting,
+        aim_point,
+        shots,
+        dead: is_ped_dead_safe(base, rvas, ped),
+        health: read_ped_health(base, rvas, ped),
     };
+    COOP_LOCAL_AIM.store(local_frame.aiming, Ordering::Relaxed);
+    COOP_LOCAL_SHOOT.store(shooting, Ordering::Relaxed);
+    let recording = crate::coop::recording_status().0;
+    {
+        static WAS_REC: AtomicBool = AtomicBool::new(false);
+        if WAS_REC.swap(recording, Ordering::Relaxed) && !recording {
+            coop_diff_report();
+        }
+    }
+    if recording {
+        let jump_evt = tick % 2 == 0 && {
+            let note = format!(
+                "z={:.2} vz={:.2} salto={} apunta={}",
+                pos[2],
+                vel[2],
+                u8::from(local_frame.jumping),
+                u8::from(local_frame.aiming)
+            );
+            coop_log_player_tasks(base, rvas, ped, &note, tick % 30 == 0)
+        };
+        let _ = jump_evt;
+        coop_jump_spy_flush();
+        coop_log_motion(base, rvas, ped);
+        if tick % 2 == 1 {
+            coop_log_trees(base, rvas, ped, &format!("z={:.2} salto={}", pos[2], u8::from(local_frame.jumping)));
+        }
+    }
+    // While recording: what the player does, 4 times a second (menyooStuff\coop_debug.log),
+    // so a jump or aim that does not reach the copy can be traced to its source.
+    if crate::coop::recording_status().0 && tick % 8 == 0 {
+        coop_debug_line(&format!(
+            "yo z={:.2} vz={:.2} gancho={} espacio={}/{}/{} mando={:#06x} salto={} apunta={} (rmb={}/{} lt={} juego={})",
+            pos[2],
+            vel[2],
+            COOP_LL_STATUS.load(Ordering::Relaxed),
+            u8::from(crate::real_key_down(0x20)),
+            COOP_LL_SPACE_PRESSES.load(Ordering::Relaxed),
+            COOP_LL_SPACE_ANY.load(Ordering::Relaxed),
+            BRIDGE.pad_buttons.load(Ordering::Relaxed),
+            u8::from(local_frame.jumping),
+            u8::from(local_frame.aiming),
+            u8::from(crate::real_key_down(0x02)),
+            u8::from(COOP_LL_RMB.load(Ordering::Relaxed)),
+            u8::from(pad_lt()),
+            u8::from(!in_vehicle && is_player_aiming_live(base, rvas, ped)),
+        ));
+    }
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
+    if !actions.ran {
+        // Skipped this frame (shared state busy): nothing to act on, and above all no peer left
+        // (their walk anchors and the rest stay as they are).
+        return;
+    }
     let local_veh = cur_veh.unwrap_or(0);
 
     // Drain any async standalone Co-Op vehicle creations returned from `coop_on_veh_spawned`!
     if HAS_COOP_SPAWNED_VEHS.swap(false, Ordering::AcqRel)
-        && let Ok(mut q) = COOP_SPAWNED_VEHS.try_lock()
+        && let Ok(mut q) = COOP_SPAWNED_VEHS.lock()
     {
         for (pid, veh_ptr) in q.drain(..) {
             if veh_ptr <= 0x10000
@@ -34406,8 +35311,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             {
                 continue;
             }
+            // World sync vehicle (host NPC traffic), not a peer's own car.
+            if (pid & WORLD_VEH_PID_BIT) != 0 {
+                match WORLD_NEW_VEHS.lock() {
+                    Ok(mut w) if w.len() < 128 => w.push((pid & !WORLD_VEH_PID_BIT, veh_ptr)),
+                    _ => actions.despawn_entities.push(veh_ptr),
+                }
+                continue;
+            }
             if let Some(peer) = actions.peers.iter_mut().find(|p| p.peer_id == pid)
                 && peer.in_vehicle
+                && coop_veh_asked_model(pid).is_none_or(|m| m == peer.veh_model)
             {
                 if peer.spawned_veh_ptr > 0x10000 && peer.spawned_veh_ptr != veh_ptr {
                     actions.despawn_entities.push(peer.spawned_veh_ptr);
@@ -34429,7 +35343,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     peer.applied_weapon_hash,
                 );
             } else {
-                // Peer disconnected or exited vehicle before async create completed -> immediate zero-leak destroy!
+                // Peer disconnected, exited or changed to another car model before the async
+                // create completed -> immediate zero-leak destroy (the right one is asked again).
                 actions.despawn_entities.push(veh_ptr);
             }
         }
@@ -34473,6 +35388,47 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         );
     }
 
+    // Walk-sync anchors of peers that are gone (timed out / left) go with them.
+    let live_ids: Vec<u32> = actions.peers.iter().map(|p| p.peer_id).collect();
+    let world_walk = WORLD_WALK_IDS.lock().map(|g| g.clone()).unwrap_or_default();
+    let stale_anchors = take_coop_walk_anchors(|a| {
+        !live_ids.contains(&a.peer_id) && !world_walk.contains(&a.peer_id)
+    });
+    if !stale_anchors.is_empty() {
+        despawn_coop_entities(base, rvas, &stale_anchors, ped, local_veh, &[]);
+    }
+
+    // Enter-vehicle button (F / pad Y) next to a peer's car copy = ride with them as a passenger,
+    // instead of the game dragging their proxy out of the driver seat. Fires on release of a tap
+    // (so the same press is not read as "exit vehicle" once seated) or after ~0.4 s held.
+    // This runs at 20 Hz (every 3rd frame).
+    static ENTER_HELD_CALLS: AtomicU32 = AtomicU32::new(0);
+    static ENTER_FROM_FOOT: AtomicBool = AtomicBool::new(false);
+    let enter_down = key_down(0x46) || pad_btn(PAD_Y);
+    let prev_held = ENTER_HELD_CALLS.load(Ordering::Relaxed);
+    let held = if enter_down { prev_held.saturating_add(1) } else { 0 };
+    ENTER_HELD_CALLS.store(held, Ordering::Relaxed);
+    if held == 1 {
+        ENTER_FROM_FOOT.store(local_veh <= 0x10000, Ordering::Relaxed);
+    }
+    let mut enter_fire = local_veh <= 0x10000
+        && ENTER_FROM_FOOT.load(Ordering::Relaxed)
+        && ((!enter_down && prev_held > 0 && prev_held < 8) || held == 8);
+
+    let mut riding_now = false;
+    let local_veh_pos = if local_veh > 0x10000 {
+        trainer::read_entity_basis_and_pos(local_veh, rvas).map(|(_, _, _, p)| p)
+    } else {
+        None
+    };
+    step_coop_world_host(base, rvas, tick, ped, local_veh, &actions.peers);
+    step_coop_twins(base, rvas, tick, local_veh, &actions.peers);
+    step_coop_world_events(base, rvas);
+    step_coop_world_reactions(base, rvas, tick, ped, &actions.peers);
+    step_coop_world_police(base, rvas, tick, ped, &actions.peers);
+    let peer_peds: Vec<u64> = actions.peers.iter().map(|p| p.spawned_ped_ptr).collect();
+    let peer_ids: Vec<(u32, u64)> = actions.peers.iter().map(|p| (p.peer_id, p.spawned_ped_ptr)).collect();
+
     for peer in actions.peers {
         let mut p_ptr = peer.spawned_ped_ptr;
         let mut v_ptr = peer.spawned_veh_ptr;
@@ -34491,7 +35447,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 state_dirty = true;
             }
             // Backoff failed spawns to once per second (`tick % 60 == 0`) to prevent spawn storms!
-            if tick % 60 == 0 {
+            // Not while they are dead: their copy comes back with them.
+            if tick % 60 == 0 && !peer.dead {
                 let spawn_pos = if peer.in_vehicle {
                     peer.interp_veh_pos
                 } else {
@@ -34514,9 +35471,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 state_dirty = true;
             }
         }
+        // We may sit in the peer's vehicle copy as a passenger (shared ride): it stays theirs while
+        // their proxy still drives it.
         let v_live = v_ptr > 0x10000
-            && v_ptr != local_veh
             && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v_ptr);
+        // We sit in this peer's vehicle copy (however we got in): tell them, so their side seats
+        // us in their real car instead of spawning a copy of "our" car on top of it.
+        let in_their_copy = peer.in_vehicle && v_ptr > 0x10000 && v_ptr == local_veh;
+        let prev_in_veh = coop_prev_in_vehicle(peer.peer_id, peer.in_vehicle);
+        if in_their_copy {
+            riding_now = true;
+        }
         if !v_live && v_ptr > 0x10000 {
             v_ptr = 0;
             v_model = 0;
@@ -34529,14 +35494,98 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             continue;
         }
 
+        // Dead over there: the copy falls dead here and lies still. Back (respawned): the dead copy
+        // goes and a new one is made where they are now.
+        let copy_dead = is_ped_dead_safe(base, rvas, p_ptr);
+        if peer.dead {
+            // Once, then again at most every second if it still stands (never every frame).
+            if !copy_dead && coop_peer_death_mark(peer.peer_id, Some(tick)) {
+                coop_end_aim(base, rvas, peer.peer_id, p_ptr);
+                coop_clear_ped_tasks(base, rvas, p_ptr);
+                // Its gun would drop here as a free (duplicated) one: taken away first (armed again
+                // once they are back).
+                remove_ped_weapons_any(base, rvas, p_ptr);
+                crate::coop::set_peer_synced_state(peer.peer_id, p_ptr, v_ptr, v_model, 0);
+                if world_kill_ped(base, rvas, p_ptr) {
+                    coop_debug_line(&format!("{} ha muerto: su copia cae", peer.name));
+                }
+            }
+            continue;
+        }
+        if coop_peer_death_mark(peer.peer_id, None) && !copy_dead {
+            // Back, but the copy never fell (it could not be killed): it just walks on.
+            reset_coop_walk_task(peer.peer_id);
+        }
+        if copy_dead {
+            coop_debug_line(&format!("{} ha vuelto: copia nueva", peer.name));
+            coop_end_aim(base, rvas, peer.peer_id, p_ptr);
+            despawn_coop_entities(base, rvas, &[p_ptr], ped, local_veh, &[]);
+            crate::coop::set_peer_synced_state(peer.peer_id, 0, v_ptr, v_model, 0);
+            continue;
+        }
+
         // Sync remote peer held weapon cleanly on change only!
-        if peer.weapon_hash != applied_wep && tick % 6 == 0 {
+        if peer.weapon_hash != applied_wep && tick % if applied_wep == 0 { 30 } else { 6 } == 0 {
             applied_wep = sync_coop_peer_weapon(base, rvas, p_ptr, peer.weapon_hash);
             crate::coop::set_peer_synced_state(peer.peer_id, p_ptr, v_ptr, v_model, applied_wep);
         }
 
+        // Their body: they switched character / became an NPC -> the copy is made again with
+        // that model (on foot, once the model is loaded here). Then their clothes and hair.
+        if tick % 10 == 3 {
+            if !peer.in_vehicle && coop_copy_needs_new_body(base, rvas, peer.ped_model, p_ptr) {
+                coop_debug_line("aspecto: nuevo cuerpo para la copia");
+                despawn_coop_entities(base, rvas, &[p_ptr], ped, local_veh, &[]);
+                crate::coop::set_peer_synced_state(peer.peer_id, 0, v_ptr, v_model, 0);
+                continue;
+            }
+            step_coop_peer_look(base, rvas, tick, peer.peer_id, p_ptr);
+        }
+
+        // Shared ride: the peer got into the copy of OUR vehicle on their screen, so on ours they
+        // sit in our real vehicle as a passenger (no copy of the car is spawned for them).
+        // Also detected without the flag (older build on the other PC, flag not there yet): their
+        // vehicle sits inside ours (< 2.5 m) — then it stays "shared" while it remains within 25 m,
+        // because a copy of it would only crash into our car.
+        let near = |r: f32| {
+            local_veh_pos.is_some_and(|lp| {
+                (lp[0] - peer.interp_veh_pos[0]).hypot(lp[1] - peer.interp_veh_pos[1]) < r
+                    && (lp[2] - peer.interp_veh_pos[2]).abs() < 4.0
+            })
+        };
+        let can_share = peer.in_vehicle && local_veh > 0x10000 && !in_their_copy;
+        let sticky = coop_ride_sticky(peer.peer_id, None);
+        let overlap = can_share && (near(2.5) || (sticky && near(25.0)));
+        if overlap != sticky {
+            coop_ride_sticky(peer.peer_id, Some(overlap));
+        }
+        let ride_ours = can_share && ((peer.riding && near(60.0)) || overlap);
+        if ride_ours {
+            if tick % 15 == 0 {
+                reset_coop_walk_task(peer.peer_id);
+            }
+            if v_live && v_ptr != local_veh {
+                despawn_coop_entities(base, rvas, &[v_ptr], ped, local_veh, &[p_ptr]);
+                crate::coop::set_peer_synced_state(peer.peer_id, p_ptr, 0, 0, applied_wep);
+            }
+            if tick % 15 == 0 && read_ped_vehicle_ptr(base, rvas, p_ptr) != Some(local_veh) {
+                let _ = seat_ped_in_any_passenger_seat(base, rvas, p_ptr, local_veh);
+            }
+            continue;
+        }
+
         if peer.in_vehicle {
-            if !v_live && peer.veh_model != 0 && tick % 60 == 0 {
+            // Just got in: drop the walking (follow) task at once, or it pulls the proxy back out
+            // of the seat toward the walk anchor while the car drives away without it.
+            if prev_in_veh != Some(true) {
+                coop_end_aim(base, rvas, peer.peer_id, p_ptr);
+                coop_clear_ped_tasks(base, rvas, p_ptr);
+            }
+            // Seating replaces the proxy's tasks: give it the follow task again once back on foot.
+            if tick % 15 == 0 {
+                reset_coop_walk_task(peer.peer_id);
+            }
+            if !v_live && peer.veh_model != 0 && tick % 30 == 0 {
                 let _ = request_coop_peer_vehicle_spawn(
                     base,
                     rvas,
@@ -34548,22 +35597,47 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 );
             }
             if v_live {
-                // Ensure remote ped stays seated in their vehicle (check at 4 Hz), then move ONLY `v_ptr`!
-                if tick % 15 == 0 && read_ped_vehicle_ptr(base, rvas, p_ptr) != Some(v_ptr) {
+                // Tap enter beside their car: sit in a passenger seat right away.
+                if enter_fire
+                    && let Some((_, _, _, vp)) = trainer::read_entity_basis_and_pos(v_ptr, rvas)
+                    && (vp[0] - pos[0]).hypot(vp[1] - pos[1]) < 4.5
+                    && (vp[2] - pos[2]).abs() < 3.0
+                    && seat_ped_in_any_passenger_seat(base, rvas, ped, v_ptr)
+                {
+                    enter_fire = false;
+                    riding_now = true;
+                }
+                let proxy_seated = read_ped_vehicle_ptr(base, rvas, p_ptr) == Some(v_ptr);
+                // We ended up in it with their proxy out (game's own enter = jack): we can't drive
+                // their car anyway, so move to a passenger seat and put them back behind the wheel.
+                if in_their_copy && !proxy_seated {
+                    let _ = seat_ped_in_any_passenger_seat(base, rvas, ped, v_ptr);
+                }
+                // Keep the proxy behind the wheel (10 Hz until seated), tasks cleared first.
+                if (in_their_copy || tick % 6 == 0) && !proxy_seated {
+                    coop_clear_ped_tasks(base, rvas, p_ptr);
                     let _ = warp_any_ped_into_vehicle(base, rvas, p_ptr, v_ptr, 0);
                 }
-                if tick % 6 == 0 {
-                    let _ = move_coop_entity_smooth(
+                // Riding inside it ourselves: update every frame in small steps so the ride (and
+                // our camera) stays smooth; otherwise 20 Hz is plenty.
+                if in_their_copy || tick % 3 == 0 {
+                    let _ = move_coop_vehicle_smooth(
                         base,
                         rvas,
                         v_ptr,
-                        rvas.vehicle_pool,
                         peer.interp_veh_pos,
                         peer.interp_veh_heading_deg,
+                        peer.veh_vel,
+                        in_their_copy,
                     );
                 }
-            } else if tick % 6 == 0 {
-                // Vehicle is still streaming/spawning — keep ped synced cleanly at peer's vehicle coords.
+            } else if tick % 6 == 0
+                && trainer::read_entity_basis_and_pos(p_ptr, rvas).is_none_or(|(_, _, _, pp)| {
+                    (pp[0] - peer.interp_veh_pos[0]).hypot(pp[1] - peer.interp_veh_pos[1]) > 8.0
+                })
+            {
+                // Vehicle is still streaming/spawning: the proxy waits at the door (the car copy
+                // appears where it stands next to it); it only follows if the car is driven off.
                 let _ = move_coop_entity_smooth(
                     base,
                     rvas,
@@ -34574,25 +35648,5141 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 );
             }
         } else {
-            // Peer is on foot: check & detach at 4 Hz if still seated from an earlier vehicle, then move ped!
-            if tick % 15 == 0 && read_ped_vehicle_ptr(base, rvas, p_ptr).is_some() {
+            // Peer is on foot. Just got out (or still seated from an earlier car): take the proxy
+            // out and stand it at the driver's door of the parked copy, as a real exit does.
+            let just_out = prev_in_veh == Some(true);
+            if (just_out || tick % 15 == 0) && read_ped_vehicle_ptr(base, rvas, p_ptr).is_some() {
                 detach_ped_from_vehicle(base, rvas, p_ptr);
-                if rvas.fn_clear_ped_tasks != 0 {
-                    let clr: extern "system" fn(u64) =
-                        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-                    clr(p_ptr);
+                coop_clear_ped_tasks(base, rvas, p_ptr);
+                if v_live
+                    && let Some((right, fwd, _, vp)) = trainer::read_entity_basis_and_pos(v_ptr, rvas)
+                {
+                    // Driver door: left side (-right), a little ahead of the centre.
+                    let door = [
+                        vp[0] - right[0] * 1.45 + fwd[0] * 0.35,
+                        vp[1] - right[1] * 1.45 + fwd[1] * 0.35,
+                        vp[2] + 0.2,
+                    ];
+                    let _ = move_coop_entity_smooth(base, rvas, p_ptr, rvas.ped_pool, door, heading_from_fwd(fwd));
+                }
+                reset_coop_walk_task(peer.peer_id);
+            }
+            // Parked copy: drop it once they are far from it (or it is far from them).
+            if v_live && tick % 60 == 0
+                && let Some((_, _, _, vp)) = trainer::read_entity_basis_and_pos(v_ptr, rvas)
+                && (vp[0] - peer.interp_pos[0]).hypot(vp[1] - peer.interp_pos[1]) > 150.0
+                && v_ptr != local_veh
+            {
+                despawn_coop_entities(base, rvas, &[v_ptr], ped, local_veh, &[p_ptr]);
+                crate::coop::set_peer_synced_state(peer.peer_id, p_ptr, 0, 0, applied_wep);
+            }
+            if tick % 30 == 0 {
+                let note = COOP_DBG_NOTE.try_lock().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default();
+                let pp = trainer::read_entity_basis_and_pos(p_ptr, rvas).map_or([0.0; 3], |b| b.3);
+                let err = (pp[0] - peer.interp_pos[0]).hypot(pp[1] - peer.interp_pos[1]);
+                coop_debug_line(&format!(
+                    "peer={} net=({:.1},{:.1},{:.1}) copia=({:.1},{:.1},{:.1}) dist={:.1} vel=({:.1},{:.1},{:.1}) apunta={} salta={} pose_apuntar={} arma={:08x} [{}]",
+                    peer.name,
+                    peer.interp_pos[0], peer.interp_pos[1], peer.interp_pos[2],
+                    pp[0], pp[1], pp[2], err,
+                    peer.vel[0], peer.vel[1], peer.vel[2],
+                    u8::from(peer.aiming), u8::from(peer.jumping),
+                    u8::from(coop_aim_state(peer.peer_id, None)), peer.weapon_hash, note
+                ));
+            }
+            // Jump: they pressed jump (sent in the packet) -> the copy jumps along an arc.
+            if peer.jumping && tick % 10 == 0 {
+                coop_dbg_note("rx-salto");
+            }
+            if coop_jump_edge(peer.peer_id, peer.jumping) {
+                coop_dbg_note("SALTO");
+                coop_end_aim(base, rvas, peer.peer_id, p_ptr);
+                // Experiment: the game's own jump; the drawn arc if that is not possible.
+            }
+            let hopping = coop_step_hop(base, rvas, peer.peer_id, p_ptr);
+            coop_watch_clone(base, rvas, p_ptr);
+            coop_watch_motion(base, rvas, p_ptr);
+            coop_motion_pending_step(base, rvas, &peer, p_ptr);
+            let real_jump = coop_real_jump_step(base, rvas, peer.peer_id, p_ptr);
+            // Aiming while standing: the copy raises its gun toward where they aim.
+            let speed = peer.vel[0].hypot(peer.vel[1]);
+            if tick % 30 == 7
+                && let Some(anim) = coop_aim_weapon_anim(peer.weapon_hash)
+            {
+                let _ = ensure_clip_dict_ready(base, rvas, anim.0);
+            }
+            // Firing: what they shot, their copy shoots (in the aiming stance, also walking slowly).
+            let shoot = coop_shots_in(
+                peer.peer_id,
+                if coop_weapon_shoots(peer.weapon_hash) { peer.shots_fired } else { 0 },
+            );
+            let aim_anim = if (coop_aim_hold(peer.peer_id, peer.aiming) && speed < 1.0) || (shoot && speed < 3.0) {
+                coop_aim_weapon_anim(peer.weapon_hash)
+            } else {
+                None
+            };
+            if hopping || real_jump {
+            } else if let Some(anim) = aim_anim
+                && step_coop_aim_pose(base, rvas, &peer, p_ptr, anim, shoot)
+            {
+            } else {
+                coop_end_aim(base, rvas, peer.peer_id, p_ptr);
+                // Walk with real animations behind an invisible anchor; slide (SetMatrix) only
+                // when the anchor is not there yet.
+                if tick % 2 == 0 {
+                    let _ = step_coop_walk_sync(base, rvas, &peer, p_ptr, ped, tick);
+                }
+                coop_track_peer(base, rvas, &peer, p_ptr);
+            }
+        }
+    }
+    COOP_LOCAL_RIDING.store(riding_now, Ordering::Relaxed);
+    step_coop_world_client(base, rvas, tick, ped, local_veh, &peer_peds, &peer_ids);
+    step_coop_items(base, rvas, tick, ped, local_veh != 0);
+}
+
+/// Local player sits as a passenger in a remote peer's vehicle copy (sent as `FLAG_RIDING_PEER`).
+static COOP_LOCAL_RIDING: AtomicBool = AtomicBool::new(false);
+
+/// Remembers each peer's in-vehicle state; returns the previous one (`None` the first time).
+fn coop_prev_in_vehicle(peer_id: u32, now: bool) -> Option<bool> {
+    static PREV: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let Ok(mut list) = PREV.try_lock() else {
+        return Some(now);
+    };
+    match list.iter_mut().find(|(p, _)| *p == peer_id) {
+        Some(e) => {
+            let prev = e.1;
+            e.1 = now;
+            Some(prev)
+        }
+        None => {
+            if list.len() > 64 {
+                list.clear();
+            }
+            list.push((peer_id, now));
+            None
+        }
+    }
+}
+
+/// Weapon-ready stance shown while a peer aims: `(dict, clip)` for pistol-like or long guns,
+/// `None` for unarmed / melee / animal attacks.
+fn coop_aim_weapon_anim(weapon_hash: u32) -> Option<(u32, u32)> {
+    const PISTOL: (u32, u32) = (0xaa8d_bbc6, 0xdfc8_7c96);
+    const RIFLE: (u32, u32) = (0x2f3b_0de2, 0xdfc8_7c96);
+    if weapon_hash == 0 {
+        return None;
+    }
+    let Some(name) = crate::names::lookup_weapon(weapon_hash) else {
+        return Some(PISTOL);
+    };
+    let lo = name.to_ascii_lowercase();
+    const NO_AIM: [&str; 26] = [
+        "unarmed", "knife", "bat", "club", "hammer", "wrench", "crowbar", "machete", "pipe",
+        "shovel", "spade", "cue", "racket", "knuckles", "cleaver", "switchblade", "baton",
+        "mallet", "bite", "kick", "maul", "attack", "antler", "venom", "ball", "detector",
+    ];
+    if NO_AIM.iter().any(|w| lo.contains(w)) {
+        return None;
+    }
+    const LONG: [&str; 9] = [
+        "rifle", "machine gun", "shotgun", "lmg", "sniper", "longshot", "hind", "kvga", "carbine",
+    ];
+    if LONG.iter().any(|w| lo.contains(w)) {
+        Some(RIFLE)
+    } else {
+        Some(PISTOL)
+    }
+}
+
+/// A gun whose shots the others' copy of the player fires too: not melee, and nothing thrown or
+/// placed (grenades, molotovs, sticky bombs, cans, mines...: a copy given those would throw real
+/// ones, several). Launchers and flare guns do fire.
+fn coop_weapon_shoots(weapon_hash: u32) -> bool {
+    if coop_aim_weapon_anim(weapon_hash).is_none() {
+        return false;
+    }
+    let Some(name) = crate::names::lookup_weapon(weapon_hash) else {
+        return true;
+    };
+    let lo = name.to_ascii_lowercase();
+    const THROWN: [&str; 11] = [
+        "grenade", "molotov", "sticky", "bomb", "flare", "snowball", "gas", "mine", "extinguisher",
+        "parachute", "petrol",
+    ];
+    !THROWN.iter().any(|w| lo.contains(w)) || lo.contains("launcher") || lo.contains(" gun")
+}
+
+/// Peers whose proxy currently plays the aim stance. `set == None` reads.
+fn coop_aim_state(peer_id: u32, set: Option<bool>) -> bool {
+    static AIMING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let Ok(mut list) = AIMING.try_lock() else {
+        return false;
+    };
+    match set {
+        None => list.contains(&peer_id),
+        Some(true) => {
+            if !list.contains(&peer_id) {
+                list.push(peer_id);
+            }
+            true
+        }
+        Some(false) => {
+            list.retain(|&p| p != peer_id);
+            false
+        }
+    }
+}
+
+/// Moves a walking ped a little WITH its physics (`SetMatrix(.., bUpdatePhysics=1, bWarp=0)`), so
+/// the correction sticks (without physics the capsule pulls it back) and its run keeps going.
+fn coop_nudge_ped(ent: u64, basis: ([f32; 3], [f32; 3], [f32; 3]), pos: [f32; 3]) {
+    let (r, f, u) = basis;
+    if let Some(vtable) = trainer::safe_read::<u64>(ent as usize)
+        && vtable > 0x10000
+        && let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
+        && set_mat_addr > 0x10000
+    {
+        let mat = trainer::Mat34V {
+            right: [r[0], r[1], r[2], 0.0],
+            forward: [f[0], f[1], f[2], 0.0],
+            up: [u[0], u[1], u[2], 0.0],
+            pos_packed: trainer::pack_sector_pos(pos),
+        };
+        let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
+            unsafe { std::mem::transmute(set_mat_addr as usize) };
+        set_mat(ent, &mat, 1, 0, 0);
+    }
+}
+
+/// Last walk-sync decision per peer, for `coop_debug.log`.
+static COOP_DBG_NOTE: Mutex<String> = Mutex::new(String::new());
+
+fn coop_dbg_note(s: &str) {
+    if let Ok(mut n) = COOP_DBG_NOTE.try_lock() {
+        let mut parts: Vec<(String, u32)> = n
+            .split(',')
+            .filter(|p| !p.is_empty())
+            .map(|p| match p.rsplit_once(" x") {
+                Some((name, c)) if c.parse::<u32>().is_ok() => (name.to_owned(), c.parse().unwrap_or(1)),
+                _ => (p.to_owned(), 1),
+            })
+            .collect();
+        if let Some(e) = parts.iter_mut().find(|(name, _)| name == s) {
+            e.1 += 1;
+        } else if parts.len() < 16 {
+            parts.push((s.to_owned(), 1));
+        }
+        *n = parts
+            .iter()
+            .map(|(name, c)| if *c > 1 { format!("{name} x{c}") } else { name.clone() })
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+}
+
+/// Twice a second: where the friend is vs where their copy is (menyooStuff\coop_debug.log).
+fn coop_debug_line(line: &str) {
+    static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    static START: OnceLock<Instant> = OnceLock::new();
+    let t = START.get_or_init(Instant::now).elapsed().as_secs_f32();
+    let Ok(mut g) = FILE.try_lock() else {
+        return;
+    };
+    if g.is_none() {
+        let path = crate::config::resolve_stuff_dir().join("coop_debug.log");
+        *g = std::fs::File::create(path).ok();
+    }
+    if let Some(f) = g.as_mut() {
+        use std::io::Write;
+        let _ = writeln!(f, "{t:8.2} {line}");
+    }
+}
+
+/// The peer stopped aiming (or got in a car): unfreeze the copy and let it walk again.
+fn coop_end_aim(base: u64, rvas: &RvaTable, peer_id: u32, proxy: u64) {
+    if !coop_aim_state(peer_id, None) {
+        return;
+    }
+    coop_aim_state(peer_id, Some(false));
+    coop_empty_proxy_clip(base, rvas, proxy);
+    if let Ok(mut l) = COOP_SHOTS.lock()
+        && let Some(e) = l.iter_mut().find(|e| e.peer_id == peer_id)
+    {
+        e.fed = 0;
+        e.progress_at = None;
+    }
+    coop_clear_ped_tasks(base, rvas, proxy);
+    reset_coop_walk_task(peer_id);
+    coop_dbg_note("fin-apuntar");
+}
+
+/// A copy's jump in progress: an arc we draw ourselves frame by frame (the game's own jump
+/// task is not available, and a physics kick barely lifted it).
+#[derive(Clone, Copy)]
+struct CoopHop {
+    peer_id: u32,
+    start_ms: u64,
+    from: [f32; 3],
+    /// Where it lands: where the peer will be when the hop ends (it also closes any gap).
+    to: [f32; 3],
+    dur_ms: u64,
+    height: f32,
+}
+
+static COOP_HOPS: Mutex<Vec<CoopHop>> = Mutex::new(Vec::new());
+
+const COOP_HOP_MS: u64 = 650;
+const COOP_HOP_HEIGHT: f32 = 0.7;
+
+/// The copy jumps toward where the peer will be in `COOP_HOP_MS` (their own position and
+/// velocity from the network), over whatever is in between. Longer gaps take a longer jump.
+fn coop_start_hop(peer: &crate::coop::RemotePeerRenderState, proxy: u64, rvas: &RvaTable) {
+    let Some((_, _, _, pp)) = trainer::read_entity_basis_and_pos(proxy, rvas) else {
+        return;
+    };
+    let Ok(mut list) = COOP_HOPS.try_lock() else {
+        return;
+    };
+    list.retain(|h| h.peer_id != peer.peer_id);
+    let sp = peer.vel[0].hypot(peer.vel[1]);
+    let k = if sp > 8.0 { 8.0 / sp } else { 1.0 };
+    let t = COOP_HOP_MS as f32 / 1000.0;
+    let to = [
+        peer.interp_pos[0] + peer.vel[0] * k * t,
+        peer.interp_pos[1] + peer.vel[1] * k * t,
+        peer.interp_pos[2],
+    ];
+    let dist = (to[0] - pp[0]).hypot(to[1] - pp[1]);
+    // Beyond what the peer covers anyway, 60 ms more per metre of gap.
+    let extra = (dist - sp.min(8.0) * t).max(0.0);
+    let dur_ms = COOP_HOP_MS + (extra * 60.0) as u64;
+    let height = COOP_HOP_HEIGHT + (to[2] - pp[2]).max(0.0) * 0.6;
+    list.push(CoopHop { peer_id: peer.peer_id, start_ms: animal_jump_now_ms(), from: pp, to, dur_ms, height });
+}
+
+/// The follow task cannot get the copy where the peer is (they climbed or jumped over something,
+/// or it took another way around): jump there instead of teleporting. At most once a second.
+fn coop_catchup_hop(peer: &crate::coop::RemotePeerRenderState, proxy: u64, rvas: &RvaTable, why: &str) -> bool {
+    static LAST: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    let now = animal_jump_now_ms();
+    let Ok(mut last) = LAST.try_lock() else {
+        return false;
+    };
+    if last.iter().any(|e| e.0 == peer.peer_id && now.saturating_sub(e.1) < 1000) {
+        return false;
+    }
+    last.retain(|e| e.0 != peer.peer_id);
+    last.push((peer.peer_id, now));
+    drop(last);
+    coop_dbg_note(why);
+    coop_start_hop(peer, proxy, rvas);
+    true
+}
+
+/// Moves the copy along its jump arc. `true` while it is in the air (skip walking meanwhile).
+fn coop_step_hop(base: u64, rvas: &RvaTable, peer_id: u32, proxy: u64) -> bool {
+    let Ok(mut list) = COOP_HOPS.try_lock() else {
+        return false;
+    };
+    let Some(i) = list.iter().position(|h| h.peer_id == peer_id) else {
+        return false;
+    };
+    let h = list[i];
+    let el = animal_jump_now_ms().saturating_sub(h.start_ms);
+    if el >= h.dur_ms || proxy <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, proxy) {
+        list.remove(i);
+        drop(list);
+        reset_coop_walk_task(peer_id);
+        return false;
+    }
+    drop(list);
+    let u = el as f32 / h.dur_ms.max(1) as f32;
+    let lift = h.height * 4.0 * u * (1.0 - u);
+    let lerp = |a: f32, b: f32| a + (b - a) * u;
+    if let Some((r, f, up, _)) = trainer::read_entity_basis_and_pos(proxy, rvas) {
+        coop_nudge_ped(
+            proxy,
+            (r, f, up),
+            [lerp(h.from[0], h.to[0]), lerp(h.from[1], h.to[1]), lerp(h.from[2], h.to[2]) + lift],
+        );
+    }
+    true
+}
+
+/// Research: the game objects reachable from a ped's task component that look like tasks
+/// (`vtable` in the game's read-only data). Returns `(vtable RVA, type field at +0xD0)`.
+/// Vtables (RVAs) of the game's task classes, from their constructors in the exe.
+static COOP_TASK_VTS: &[u32] = &[
+    0x61c0200, 0x61f6010, 0x62b08f0, 0x62f9ce8, 0x632faf0, 0x6330040, 0x6330570, 0x6330ab0,
+    0x6330fe0, 0x6331510, 0x6331a40, 0x6331f70, 0x63324a0, 0x63339b0, 0x6334410, 0x63344c0,
+    0x6337c00, 0x6337d60, 0x6340fd0, 0x6341580, 0x6341b00, 0x6342080, 0x6344160, 0x63445a0,
+    0x6344b20, 0x6345530, 0x6346450, 0x634d550, 0x63545f8, 0x638fa10, 0x63902b0, 0x63906f0,
+    0x6390b30, 0x6390f70, 0x63913b0, 0x63917f0, 0x6391c10, 0x6392050, 0x6392490, 0x63928d0,
+    0x6392d10, 0x63af270, 0x63af690, 0x63b60c0, 0x63ba520, 0x63bbf80, 0x63bc3a0, 0x63bc7c0,
+    0x63bcbf0, 0x63bd010, 0x63bd430, 0x63bd850, 0x63bdc70, 0x63be090, 0x63be4b0, 0x63be8d0,
+    0x63bf160, 0x63c0d40, 0x63c11d0, 0x63c1270, 0x63c17e0, 0x63c1d50, 0x63c2550, 0x63c3be0,
+    0x63c4180, 0x63c4720, 0x63c4cc0, 0x63c5260, 0x63c5810, 0x63c5db0, 0x63c6360, 0x63c6900,
+    0x63c6ea0, 0x63c7f80, 0x63c9550, 0x63c9590, 0x63ca1c0, 0x63ca700, 0x63cac30, 0x63d5980,
+    0x63fad30, 0x63fb190, 0x63fb5d0, 0x63fba30, 0x63fcbc0, 0x63fd1f0, 0x63fd650, 0x63fdab0,
+    0x64036a0, 0x6403ae0, 0x6403f00, 0x6404790, 0x6405110, 0x6405550, 0x6406780, 0x6406be0,
+    0x6407040, 0x6407490, 0x64078d0, 0x6407d10, 0x6408130, 0x6408570, 0x64089a0, 0x6409210,
+    0x6409660, 0x6409ab0, 0x640a350, 0x640a900, 0x640b520, 0x640b970, 0x640be10, 0x640c2d0,
+    0x640c790, 0x640d0d0, 0x640e550, 0x640e9f0, 0x640ee90, 0x640f330, 0x640fce0, 0x64106a0,
+    0x6410b40, 0x6410fe0, 0x6411480, 0x6411980, 0x6411e50, 0x6412310, 0x64127d0, 0x64130c0,
+    0x6413570, 0x6413bc0, 0x6414080, 0x6414600, 0x6414aa0, 0x6415950, 0x6415e10, 0x6416460,
+    0x6416900, 0x6417250, 0x6417b70, 0x6418450, 0x647acf8, 0x65169f0, 0x6516e30, 0x6517270,
+    0x65176b0, 0x6517ad0, 0x6517f10, 0x6518340, 0x6518770, 0x6518bc0, 0x6519880, 0x6519cc0,
+    0x651a0e0, 0x651a500, 0x651a920, 0x651ad40, 0x651b180, 0x651b5c0, 0x651ba00, 0x651be30,
+    0x651fb48, 0x6522550, 0x6522a20, 0x6522ee0, 0x6523ca0, 0x6524520, 0x6524da0, 0x65251e0,
+    0x6525620, 0x6525a60, 0x6527990, 0x65379f0, 0x6537e10, 0x6538f40, 0x65393a0, 0x65397c0,
+    0x6539c30, 0x653a070, 0x653a4b0, 0x653a8f0, 0x653ad30, 0x653b5d0, 0x653ba40, 0x653be80,
+    0x653c710, 0x653cb50, 0x653cf90, 0x65a4880, 0x65a4d70, 0x65a5750, 0x65a5c30, 0x65a60d0,
+    0x65a6570, 0x65a6a30, 0x65d15b0, 0x65f5630, 0x6623a20, 0x6623e40, 0x6624270, 0x6650f20,
+    0x6651b80, 0x66521a0, 0x66527e0, 0x6652e00, 0x6653420, 0x6653a60, 0x6654080, 0x66546c0,
+    0x6654d00, 0x6655340, 0x6655980, 0x66564f0, 0x6656b30, 0x6657060, 0x6657680, 0x6657ca0,
+    0x66582e0, 0x6658920, 0x665a9a0, 0x665ade0, 0x665b220, 0x665b660, 0x665ba80, 0x665bec0,
+    0x665c760, 0x665d8f0, 0x665dd90, 0x665e1c0, 0x665e680, 0x665eaa0, 0x665ef00, 0x665f7f0,
+    0x6660a50, 0x6661800, 0x6663530, 0x66641f0, 0x6664610, 0x6664a30, 0x66652d0, 0x6665bd0,
+    0x6666870, 0x6666c90, 0x6667a10, 0x6667ae0, 0x6667f80, 0x66683b0, 0x66687e0, 0x6669180,
+    0x66695c0, 0x6669e00, 0x666a670, 0x666aab0, 0x666aed0, 0x666b350, 0x666bba0, 0x666bfc0,
+    0x666c3e0, 0x666c820, 0x666cc60, 0x666d080, 0x666d4a8, 0x666d538, 0x666da28, 0x666dac0,
+    0x666dee0, 0x666e300, 0x666f4b0, 0x66701b0, 0x6670eb0, 0x66712d0, 0x66716f0, 0x6671b30,
+    0x6671fc0, 0x6672830, 0x6672c50, 0x66731a0, 0x66740f0, 0x6674630, 0x668b1b8, 0x66a3790,
+    0x66a3ce0, 0x66a4230, 0x66a4780, 0x66a4cd0, 0x66a6f00, 0x66a7370, 0x66a7c90, 0x66a8100,
+    0x66a8570, 0x66a89e0, 0x66a8e70, 0x66a92e0, 0x66a9750, 0x66a9bc0, 0x66aa040, 0x66aa4b0,
+    0x66aa920, 0x66ab240, 0x66ab6d0, 0x66abb60, 0x66abff0, 0x66ac910, 0x66ad230, 0x66ad6a0,
+    0x66adb10, 0x66adfa0, 0x66ae8a0, 0x66aed10, 0x66af180, 0x66af610, 0x66afaa0, 0x66aff10,
+    0x66b03a0, 0x66b0810, 0x66b0ca0, 0x66b1110, 0x66b1580, 0x66b19f0, 0x66b2310, 0x66b2780,
+    0x66b2bf0, 0x66b3080, 0x66b34f0, 0x66b3960, 0x66b3e30, 0x66b4300, 0x66b47d0, 0x66b5170,
+    0x66b5640, 0x66b5b10, 0x66b5fe0, 0x66b64b0, 0x66b6940, 0x66b6db0, 0x66b7220, 0x66b7690,
+    0x66b7b00, 0x66b7fc0, 0x66b8450, 0x66b88c0, 0x66b8d30, 0x66b91c0, 0x66b9650, 0x66b9ac0,
+    0x66b9f50, 0x66ba3c0, 0x66ba850, 0x66bacc0, 0x66bb5a0, 0x66bba10, 0x66bbe80, 0x66bc2f0,
+    0x66bc780, 0x66bcc10, 0x66bd080, 0x66bd510, 0x66bd9a0, 0x66bde30, 0x66be2a0, 0x66be710,
+    0x66beff0, 0x66bf460, 0x66bf8f0, 0x66bfd60, 0x66c03b0, 0x66c0cb0, 0x66c1120, 0x66c1590,
+    0x66c22f0, 0x66c2770, 0x66c2bf0, 0x66c3070, 0x66c3530, 0x66c39c0, 0x66c3e40, 0x66c42c0,
+    0x66c4740, 0x66c4bc0, 0x66c5040, 0x66c54c0, 0x66c5940, 0x66c5dc0, 0x66c6240, 0x66c66c0,
+    0x66c6b40, 0x66c7158, 0x66c7230, 0x66c7280, 0x66c86c0, 0x66c8b00, 0x66c93b0, 0x66c97f0,
+    0x66c9c30, 0x66ca070, 0x66cb1b0, 0x66cb7b0, 0x66cc080, 0x66cc0d0, 0x66cc4f8, 0x66ce080,
+    0x66ceb60, 0x66cf3d0, 0x66cf800, 0x66d3c90, 0x66d3ea0, 0x66d42c0, 0x66d46e0, 0x66d53c0,
+    0x66d57e0, 0x66d6180, 0x66d6b00, 0x66d6fc0, 0x66d7cc0, 0x66d8180, 0x66d85a0, 0x66d96a0,
+    0x66d9ae0, 0x66d9f80, 0x66da3c0, 0x66da7e0, 0x66dac00, 0x66db020, 0x66db4d0, 0x66db980,
+    0x66dc240, 0x66dcf70, 0x66dfbd0, 0x66dfed0, 0x66dff70, 0x66e0310, 0x66e07f0, 0x66e0c20,
+    0x66e1680, 0x66e16d8, 0x66e16e8, 0x6714220, 0x6719470, 0x671a490, 0x675487c,
+];
+
+/// Memory read for the research scanner through `ReadProcessMemory`: memory the game frees
+/// in the middle of a read gives an error here instead of crashing the game.
+fn coop_rd_bytes(addr: usize, buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if addr < 0x10000 || addr >= 0x7fff_ffff_0000 || buf.is_empty() {
+        return false;
+    }
+    let mut got = 0usize;
+    // SAFETY: the kernel validates the source range; `buf` is a valid destination.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), addr as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut got)
+    } != 0;
+    ok && got == buf.len()
+}
+
+fn coop_rd<T: Copy + Default>(addr: usize) -> Option<T> {
+    let mut v = T::default();
+    // SAFETY: plain integer types only (u16/u32/u64); every byte pattern is valid.
+    let bytes = unsafe { std::slice::from_raw_parts_mut((&mut v as *mut T).cast::<u8>(), size_of::<T>()) };
+    coop_rd_bytes(addr, bytes).then_some(v)
+}
+
+/// Research: which bytes of the player's components flip right when the game starts its jump
+/// task (type 280) or the player starts aiming. Report written when the recording stops.
+struct CoopDiff {
+    frame: u32,
+    jumps: u32,
+    aims: u32,
+    was_aiming: bool,
+    snaps: Vec<Vec<u8>>,
+    last_change: Vec<Vec<u32>>,
+    total: Vec<Vec<u16>>,
+    jump_hits: Vec<Vec<u8>>,
+    aim_hits: Vec<Vec<u8>>,
+}
+
+static COOP_DIFF: Mutex<Option<CoopDiff>> = Mutex::new(None);
+const COOP_DIFF_KINDS: u32 = 0x50;
+const COOP_DIFF_MAX: usize = 0x2000;
+
+fn coop_diff_step(base: u64, rvas: &RvaTable, ped: u64, jump_evt: bool, aiming: bool) {
+    let Some(ent_id) = (ped > 0x10000).then(|| coop_rd::<u32>((ped + rvas.ped_entity_id) as usize)).flatten() else {
+        return;
+    };
+    let Ok(mut g) = COOP_DIFF.try_lock() else {
+        return;
+    };
+    let d = g.get_or_insert_with(|| CoopDiff {
+        frame: 0,
+        jumps: 0,
+        aims: 0,
+        was_aiming: aiming,
+        snaps: vec![Vec::new(); COOP_DIFF_KINDS as usize],
+        last_change: vec![Vec::new(); COOP_DIFF_KINDS as usize],
+        total: vec![Vec::new(); COOP_DIFF_KINDS as usize],
+        jump_hits: vec![Vec::new(); COOP_DIFF_KINDS as usize],
+        aim_hits: vec![Vec::new(); COOP_DIFF_KINDS as usize],
+    });
+    d.frame += 1;
+    let mut buf = vec![0u8; COOP_DIFF_MAX];
+    for k in 0..COOP_DIFF_KINDS as usize {
+        let Some((comp, size)) = coop_entity_component(base, ent_id, k as u32) else {
+            continue;
+        };
+        let len = (size as usize).min(COOP_DIFF_MAX);
+        if len == 0 || !coop_rd_bytes(comp as usize, &mut buf[..len]) {
+            continue;
+        }
+        if d.snaps[k].len() != len {
+            d.snaps[k] = buf[..len].to_vec();
+            d.last_change[k] = vec![0; len];
+            d.total[k] = vec![0; len];
+            d.jump_hits[k] = vec![0; len];
+            d.aim_hits[k] = vec![0; len];
+            continue;
+        }
+        for i in 0..len {
+            if d.snaps[k][i] != buf[i] {
+                d.snaps[k][i] = buf[i];
+                d.last_change[k][i] = d.frame;
+                d.total[k][i] = d.total[k][i].saturating_add(1);
+            }
+        }
+    }
+    let aim_evt = aiming && !d.was_aiming;
+    d.was_aiming = aiming;
+    if jump_evt {
+        d.jumps += 1;
+    }
+    if aim_evt {
+        d.aims += 1;
+    }
+    if jump_evt || aim_evt {
+        let since = d.frame.saturating_sub(8);
+        for k in 0..COOP_DIFF_KINDS as usize {
+            for i in 0..d.snaps[k].len() {
+                if d.last_change[k][i] > since && d.last_change[k][i] != 0 {
+                    if jump_evt {
+                        d.jump_hits[k][i] = d.jump_hits[k][i].saturating_add(1);
+                    }
+                    if aim_evt {
+                        d.aim_hits[k][i] = d.aim_hits[k][i].saturating_add(1);
+                    }
                 }
             }
-            if tick % 6 == 0 {
-                let _ = move_coop_entity_smooth(
-                    base,
-                    rvas,
-                    p_ptr,
-                    rvas.ped_pool,
-                    peer.interp_pos,
-                    peer.interp_heading_deg,
-                );
+        }
+    }
+}
+
+fn coop_diff_report() {
+    let Some(d) = COOP_DIFF.try_lock().ok().and_then(|mut g| g.take()) else {
+        return;
+    };
+    coop_debug_line(&format!("diff: {} fotogramas, {} saltos (tarea 280), {} apuntados", d.frame, d.jumps, d.aims));
+    for (label, hits, n) in [("salto", &d.jump_hits, d.jumps), ("apuntar", &d.aim_hits, d.aims)] {
+        if n == 0 {
+            continue;
+        }
+        let mut c: Vec<(u8, u16, usize, usize)> = Vec::new();
+        for k in 0..hits.len() {
+            for i in 0..hits[k].len() {
+                if hits[k][i] as u32 + 1 >= n.max(2) {
+                    c.push((hits[k][i], d.total[k][i], k, i));
+                }
             }
+        }
+        // Bytes that flipped at (nearly) every event and rarely otherwise first.
+        c.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+        coop_debug_line(&format!("diff {label}: {} candidatos", c.len()));
+        for chunk in c.iter().take(60).collect::<Vec<_>>().chunks(6) {
+            let s: Vec<String> = chunk
+                .iter()
+                .map(|(h, t, k, i)| format!("K{k:x}+{i:x} {h}/{n} c={t} v={:02x}", d.snaps[*k][*i]))
+                .collect();
+            coop_debug_line(&format!("  {}", s.join(" | ")));
+        }
+    }
+}
+
+/// Component slots (component index, byte offset) that held a task in the last full pass.
+/// `u32::MAX` as the second offset = the task sits right in the component.
+static COOP_TASK_SLOTS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+/// Address of entity component `k` (the game keeps one u16 index per entity per component kind;
+/// pool `k` has its base at `[pools + k*16]` and its entry size at `[pools + k*16 + 8]`).
+fn coop_entity_component(base: u64, ent_id: u32, k: u32) -> Option<(u64, u64)> {
+    if ent_id & 0x3e_0000 != 0x6_0000 {
+        return None;
+    }
+    let stride = coop_rd::<u32>((base + 0xabb_eecc) as usize)? as u64;
+    let table = coop_rd::<u64>((base + 0xabb_eed8) as usize)?;
+    let pools = coop_rd::<u64>((base + 0xabb_eee8) as usize)?;
+    let idx = (ent_id & 0x1ffff) as u64 * stride + k as u64;
+    let ci = coop_rd::<u16>((table + idx * 2) as usize)?;
+    if ci == 0xffff || pools <= 0x10000 {
+        return None;
+    }
+    let pbase = coop_rd::<u64>((pools + k as u64 * 16) as usize)?;
+    let psize = coop_rd::<u64>((pools + k as u64 * 16 + 8) as usize)?;
+    (pbase > 0x10000 && psize > 0).then_some((pbase + ci as u64 * psize, psize))
+}
+
+fn coop_scan_ped_tasks(base: u64, rvas: &RvaTable, ped: u64, full: bool) -> Vec<(u32, u16, String)> {
+    let mut out: Vec<(u32, u16, String)> = Vec::new();
+    let Some(ent_id) = (ped > 0x10000)
+        .then(|| coop_rd::<u32>((ped + rvas.ped_entity_id) as usize))
+        .flatten()
+    else {
+        return out;
+    };
+    let task_vt = |v: u64| -> Option<u32> {
+        if v <= 0x10000 || v >= 0x7fff_ffff_0000 {
+            return None;
+        }
+        let vt = coop_rd::<u64>(v as usize)?;
+        let rva = vt.checked_sub(base)?;
+        (rva < 0x1_0000_0000 && COOP_TASK_VTS.binary_search(&(rva as u32)).is_ok()).then_some(rva as u32)
+    };
+    let mut seen: Vec<u64> = Vec::new();
+    let mut queue: Vec<(u64, u32, String)> = Vec::new();
+    let mut slots_found: Vec<(u32, u32, u32)> = Vec::new();
+    let mut check = |k: u32, off: u32, off2: u32, v: u64, queue: &mut Vec<(u64, u32, String)>, seen: &mut Vec<u64>| -> bool {
+        let v = v & !0xf;
+        if seen.contains(&v) {
+            return true;
+        }
+        if let Some(vt) = task_vt(v) {
+            seen.push(v);
+            slots_found.push((k, off, off2));
+            let name = if off2 == u32::MAX { format!("K{k:x}+{off:x}") } else { format!("K{k:x}+{off:x}+{off2:x}") };
+            queue.push((v, vt, name));
+            return true;
+        }
+        false
+    };
+    if full {
+        let mut buf = vec![0u8; 0x2000];
+        let mut sub = [0u8; 0x200];
+        let mut budget = 400u32;
+        let (rd_lo, rd_hi) = (base + 0x5f4_1000, base + 0x67e_2000);
+        for k in 0..0x50u32 {
+            let Some((comp, size)) = coop_entity_component(base, ent_id, k) else {
+                continue;
+            };
+            let len = (size as usize).min(0x2000) & !7;
+            if len == 0 || !coop_rd_bytes(comp as usize, &mut buf[..len]) {
+                continue;
+            }
+            for (i, c) in buf[..len].chunks_exact(8).enumerate() {
+                let v = u64::from_le_bytes(c.try_into().unwrap_or([0; 8]));
+                if v & !0xf > 0x10000 && v < 0x7fff_ffff_0000 && !(base..base + 0xb10_0000).contains(&v) {
+                    let off = (i * 8) as u32;
+                    if check(k, off, u32::MAX, v, &mut queue, &mut seen) || budget == 0 {
+                        continue;
+                    }
+                    // One level down, into other game objects (a task tree, a manager...).
+                    let o = v & !0xf;
+                    if !coop_rd::<u64>(o as usize).is_some_and(|vt| (rd_lo..rd_hi).contains(&vt)) {
+                        continue;
+                    }
+                    budget -= 1;
+                    if !coop_rd_bytes(o as usize, &mut sub) {
+                        continue;
+                    }
+                    for (j, c2) in sub.chunks_exact(8).enumerate().skip(1) {
+                        let w = u64::from_le_bytes(c2.try_into().unwrap_or([0; 8]));
+                        if w & !0xf > 0x10000 && w < 0x7fff_ffff_0000 && !(base..base + 0xb10_0000).contains(&w) {
+                            check(k, off, (j * 8) as u32, w, &mut queue, &mut seen);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let known = COOP_TASK_SLOTS.try_lock().map(|s| s.clone()).unwrap_or_default();
+        for (k, off, off2) in known {
+            let Some((comp, _)) = coop_entity_component(base, ent_id, k) else {
+                continue;
+            };
+            let Some(mut v) = coop_rd::<u64>((comp + off as u64) as usize) else {
+                continue;
+            };
+            if off2 != u32::MAX {
+                let Some(w) = coop_rd::<u64>(((v & !0xf) + off2 as u64) as usize) else {
+                    continue;
+                };
+                v = w;
+            }
+            check(k, off, off2, v, &mut queue, &mut seen);
+        }
+    }
+    if full && let Ok(mut s) = COOP_TASK_SLOTS.try_lock() {
+        *s = slots_found;
+    }
+    // Each task: follow nearby task pointers (subtask / parent) one level at a time.
+    while let Some((p, vt, name)) = queue.pop() {
+        let ty = (coop_rd::<u32>((p + 0xd0) as usize).unwrap_or(0) & 0x7ff) as u16;
+        out.push((vt, ty, name.clone()));
+        if out.len() >= 40 {
+            break;
+        }
+        let mut raw = [0u8; 0x60];
+        if !coop_rd_bytes((p + 8) as usize, &mut raw) {
+            continue;
+        }
+        for (i, c) in raw.chunks_exact(8).enumerate() {
+            let v = u64::from_le_bytes(c.try_into().unwrap_or([0; 8])) & !0xf;
+            if v <= 0x10000 || seen.contains(&v) {
+                continue;
+            }
+            if let Some(cvt) = task_vt(v) {
+                seen.push(v);
+                queue.push((v, cvt, format!("{name}>{:x}", 8 + i * 8)));
+            }
+        }
+    }
+    out.sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)).then(x.2.len().cmp(&y.2.len())));
+    out.dedup_by(|x, y| x.0 == y.0 && x.1 == y.1);
+    out
+}
+
+/// While recording: log the player's task objects whenever the set changes (research for the
+/// game's own jump / aim tasks).
+fn coop_log_player_tasks(base: u64, rvas: &RvaTable, ped: u64, note: &str, full: bool) -> bool {
+    static PREV: Mutex<Vec<(u32, u16)>> = Mutex::new(Vec::new());
+    let now = coop_scan_ped_tasks(base, rvas, ped, full);
+    let keys: Vec<(u32, u16)> = now.iter().map(|t| (t.0, t.1)).collect();
+    let Ok(mut prev) = PREV.try_lock() else {
+        return false;
+    };
+    if *prev == keys {
+        return false;
+    }
+    let jump_new = keys.iter().any(|t| t.1 == 280 && !prev.contains(t));
+    let added: Vec<String> = now
+        .iter()
+        .filter(|t| !prev.contains(&(t.0, t.1)))
+        .map(|(v, t, p)| format!("{v:x}:{t}@{p}"))
+        .collect();
+    let gone: Vec<String> = prev.iter().filter(|t| !keys.contains(t)).map(|(v, t)| format!("{v:x}:{t}")).collect();
+    coop_debug_line(&format!("tareas {note} +[{}] -[{}]", added.join(" "), gone.join(" ")));
+    *prev = keys;
+    jump_new
+}
+
+/// A task tree as the game keeps it (its `0x20d670` puts a task at level N): tasks at
+/// `+0x70 + 8*N`, number of levels at `+0xB8`. Where one sits: component kind, pointer slot in
+/// that component (`u32::MAX` = the tree is right in the component) and offset of the tree.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CoopTreeLoc {
+    k: u32,
+    ptr: u32,
+    x: i32,
+}
+
+/// Where one of the two context pointers of the jump task (`+0x290`, `+0x298`) comes from.
+#[derive(Clone, Copy, Debug)]
+enum CoopParam {
+    Zero,
+    Ped,
+    /// Same value as the task at this level of the same tree.
+    Level(u32),
+    /// Address inside this component of the ped.
+    Comp(u32, u32),
+    /// Value stored at this offset of the ped.
+    PedField(u32),
+    /// Value stored at this offset of this component of the ped.
+    CompField(u32, u32),
+    /// Value stored at this offset of the task at this level of the tree.
+    LevelField(u32, u32),
+    /// Same value as on the player (shared game data).
+    Raw(u64),
+}
+
+#[derive(Clone, Copy)]
+struct CoopJumpLearn {
+    loc: CoopTreeLoc,
+    level: u32,
+    params: [CoopParam; 2],
+}
+
+/// Learned from the player's own jumps while recording (research for the copy's real jump).
+static COOP_JUMP_LEARN: Mutex<Option<CoopJumpLearn>> = Mutex::new(None);
+
+const COOP_TREE_TASKS: u64 = 0x70;
+const COOP_TREE_COUNT: u64 = 0xb8;
+const COOP_VT_JUMP: u64 = 0x63c_6ea0;
+const COOP_FN_NEW_JUMP: u64 = 0x142_d740;
+const COOP_FN_SET_TREE_TASK: u64 = 0x20_d670;
+
+fn coop_task_type(base: u64, t: u64) -> Option<u16> {
+    let vt = coop_rd::<u64>(t as usize)?;
+    let rva = vt.checked_sub(base)?;
+    if rva >= 0x1_0000_0000 || COOP_TASK_VTS.binary_search(&(rva as u32)).is_err() {
+        return None;
+    }
+    Some((coop_rd::<u32>((t + 0xd0) as usize)? & 0x7ff) as u16)
+}
+
+/// Levels of the tree at `t` as (task, type), if it looks like a task tree.
+fn coop_tree_levels(base: u64, t: u64) -> Option<Vec<(u64, u16)>> {
+    let n = coop_rd::<u32>((t + COOP_TREE_COUNT) as usize)?;
+    if !(1..=8).contains(&n) {
+        return None;
+    }
+    let mut raw = [0u8; 72];
+    if !coop_rd_bytes((t + COOP_TREE_TASKS) as usize, &mut raw) {
+        return None;
+    }
+    let slot = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8])) & !0xf;
+    let mut out = Vec::new();
+    for i in 0..n as usize {
+        let s = slot(i);
+        if s == 0 {
+            out.push((0, 0));
+        } else {
+            // A task class missing from our list: kept, as type 0xFFFF.
+            out.push((s, coop_task_type(base, s).unwrap_or(0xffff)));
+        }
+    }
+    // Level 0 holds a known task.
+    if out[0].0 == 0 || out[0].1 == 0xffff {
+        return None;
+    }
+    Some(out)
+}
+
+fn coop_tree_addr(base: u64, ent_id: u32, loc: CoopTreeLoc) -> Option<u64> {
+    let (comp, _) = coop_entity_component(base, ent_id, loc.k)?;
+    let o = if loc.ptr == u32::MAX {
+        comp
+    } else {
+        coop_rd::<u64>((comp + loc.ptr as u64) as usize)? & !0xf
+    };
+    (o > 0x10000).then(|| (o as i64 + loc.x as i64) as u64)
+}
+
+/// Every task tree in a ped's components, and one object pointer further.
+fn coop_find_trees(base: u64, ent_id: u32) -> Vec<(CoopTreeLoc, Vec<(u64, u16)>)> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 0x2000];
+    let (rd_lo, rd_hi) = (base + 0x5f4_1000, base + 0x67e_2000);
+    let mut budget = 300u32;
+    for k in 0..0x50u32 {
+        let Some((comp, size)) = coop_entity_component(base, ent_id, k) else {
+            continue;
+        };
+        let len = (size as usize).min(0x2000) & !7;
+        if len < 0xc0 || !coop_rd_bytes(comp as usize, &mut buf[..len]) {
+            continue;
+        }
+        let rd32 = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap_or([0; 4]));
+        let rd64 = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap_or([0; 8]));
+        for x in (0..len - 0xc0).step_by(8) {
+            if (1..=8).contains(&rd32(x + 0xb8))
+                && rd64(x + 0x70) & !0xf > 0x10000
+                && let Some(lv) = coop_tree_levels(base, comp + x as u64)
+            {
+                out.push((CoopTreeLoc { k, ptr: u32::MAX, x: x as i32 }, lv));
+            }
+        }
+        for p in (0..len).step_by(8) {
+            if budget == 0 {
+                break;
+            }
+            let o = rd64(p) & !0xf;
+            if o <= 0x10000 || o >= 0x7fff_ffff_0000 || (base..base + 0xb10_0000).contains(&o) {
+                continue;
+            }
+            if !coop_rd::<u64>(o as usize).is_some_and(|vt| (rd_lo..rd_hi).contains(&vt))
+                || coop_task_type(base, o).is_some()
+            {
+                continue;
+            }
+            budget -= 1;
+            let mut sub = [0u8; 0x240];
+            if !coop_rd_bytes((o - 0x20) as usize, &mut sub) {
+                continue;
+            }
+            for xr in (0..0x240 - 0xc0).step_by(8) {
+                let n = u32::from_le_bytes(sub[xr + 0xb8..xr + 0xbc].try_into().unwrap_or([0; 4]));
+                let s0 = u64::from_le_bytes(sub[xr + 0x70..xr + 0x78].try_into().unwrap_or([0; 8])) & !0xf;
+                if (1..=8).contains(&n)
+                    && s0 > 0x10000
+                    && let Some(lv) = coop_tree_levels(base, o - 0x20 + xr as u64)
+                {
+                    out.push((CoopTreeLoc { k, ptr: p as u32, x: xr as i32 - 0x20 }, lv));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn coop_tree_name(l: CoopTreeLoc) -> String {
+    if l.ptr == u32::MAX {
+        format!("K{:x}+{:x}", l.k, l.x)
+    } else {
+        format!("K{:x}+{:x}>{}{:x}", l.k, l.ptr, if l.x < 0 { "-" } else { "+" }, l.x.unsigned_abs())
+    }
+}
+
+/// Where a jump-task context pointer comes from, judged on the player's own jump.
+fn coop_param_source(base: u64, ent_id: u32, ped: u64, v: u64, off: u64, lv: &[(u64, u16)], skip: usize) -> Option<CoopParam> {
+    if v == 0 {
+        return Some(CoopParam::Zero);
+    }
+    if v == ped {
+        return Some(CoopParam::Ped);
+    }
+    for (i, (t, _)) in lv.iter().enumerate() {
+        if i != skip && *t != 0 && coop_rd::<u64>((t + off) as usize) == Some(v) {
+            return Some(CoopParam::Level(i as u32));
+        }
+    }
+    for k in 0..0x50u32 {
+        if let Some((comp, size)) = coop_entity_component(base, ent_id, k)
+            && (comp..comp + size).contains(&v)
+        {
+            return Some(CoopParam::Comp(k, (v - comp) as u32));
+        }
+    }
+    // Stored in a field: of the ped, of a component, of a task in the tree.
+    let find = |addr: u64, len: usize| -> Option<u32> {
+        let mut buf = vec![0u8; len];
+        if !coop_rd_bytes(addr as usize, &mut buf) {
+            return None;
+        }
+        buf.chunks_exact(8)
+            .position(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8])) & !0xf == v & !0xf)
+            .map(|i| (i * 8) as u32)
+    };
+    if let Some(o) = find(ped, 0x1000) {
+        return Some(CoopParam::PedField(o));
+    }
+    for (i, (t, _)) in lv.iter().enumerate() {
+        if i != skip
+            && *t != 0
+            && let Some(o) = find(*t, 0x900)
+        {
+            return Some(CoopParam::LevelField(i as u32, o));
+        }
+    }
+    for k in 0..0x50u32 {
+        if let Some((comp, size)) = coop_entity_component(base, ent_id, k)
+            && let Some(o) = find(comp, (size as usize).min(0x2000) & !7)
+        {
+            return Some(CoopParam::CompField(k, o));
+        }
+    }
+    Some(CoopParam::Raw(v))
+}
+
+fn coop_param_value(base: u64, ent_id: u32, ped: u64, p: CoopParam, off: u64, lv: &[(u64, u16)]) -> Option<u64> {
+    match p {
+        CoopParam::Zero => Some(0),
+        CoopParam::Ped => Some(ped),
+        CoopParam::Level(i) => {
+            let t = lv.get(i as usize)?.0;
+            (t != 0).then(|| coop_rd::<u64>((t + off) as usize)).flatten()
+        }
+        CoopParam::Comp(k, o) => coop_entity_component(base, ent_id, k).map(|(c, _)| c + o as u64),
+        CoopParam::PedField(o) => coop_rd::<u64>((ped + o as u64) as usize),
+        CoopParam::CompField(k, o) => coop_entity_component(base, ent_id, k)
+            .and_then(|(c, _)| coop_rd::<u64>((c + o as u64) as usize)),
+        CoopParam::LevelField(i, o) => {
+            let t = lv.get(i as usize)?.0;
+            (t != 0).then(|| coop_rd::<u64>((t + o as u64) as usize)).flatten()
+        }
+        CoopParam::Raw(v) => Some(v),
+    }
+}
+
+/// While recording: log the player's task trees when they change, and learn where the game puts
+/// its jump task (tree, level, context pointers) so the copy can get one.
+fn coop_log_trees(base: u64, rvas: &RvaTable, ped: u64, note: &str) {
+    static PREV: Mutex<Vec<(CoopTreeLoc, Vec<u16>)>> = Mutex::new(Vec::new());
+    let Some(ent_id) = (ped > 0x10000).then(|| coop_rd::<u32>((ped + rvas.ped_entity_id) as usize)).flatten() else {
+        return;
+    };
+    let trees = coop_find_trees(base, ent_id);
+    let learned = COOP_JUMP_LEARN.try_lock().map(|g| g.is_some()).unwrap_or(true);
+    for (loc, lv) in &trees {
+        let Some(l) = lv.iter().position(|t| t.1 == 280) else {
+            continue;
+        };
+        if learned {
+            break;
+        }
+        let jt = lv[l].0;
+        let v = [
+            coop_rd::<u64>((jt + 0x290) as usize).unwrap_or(0),
+            coop_rd::<u64>((jt + 0x298) as usize).unwrap_or(0),
+        ];
+        let p0 = coop_param_source(base, ent_id, ped, v[0], 0x290, lv, l);
+        let p1 = coop_param_source(base, ent_id, ped, v[1], 0x298, lv, l);
+        coop_debug_line(&format!(
+            "salto-arbol {} nivel {l} p290={:x} ({p0:?}) p298={:x} ({p1:?}) ped={ped:x}",
+            coop_tree_name(*loc),
+            v[0],
+            v[1]
+        ));
+        if let (Some(a), Some(b)) = (p0, p1)
+            && let Ok(mut g) = COOP_JUMP_LEARN.try_lock()
+        {
+            *g = Some(CoopJumpLearn { loc: *loc, level: l as u32, params: [a, b] });
+        }
+    }
+    let keys: Vec<(CoopTreeLoc, Vec<u16>)> = trees.iter().map(|(l, lv)| (*l, lv.iter().map(|t| t.1).collect())).collect();
+    {
+        static PARENT: Mutex<(u16, Vec<u32>)> = Mutex::new((0, Vec::new()));
+        if let Some((_, lv)) = trees.iter().find(|(l, lv)| l.ptr == u32::MAX && lv.len() >= 2 && lv[0].1 == 269)
+            && let Ok(mut p) = PARENT.try_lock()
+        {
+            let state = lv[1].1;
+            let mut raw = vec![0u8; 0x400];
+            if state != p.0 && coop_rd_bytes(lv[0].0 as usize, &mut raw) {
+                let words: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap_or([0; 4]))).collect();
+                if p.1.len() == words.len() {
+                    let ch: Vec<String> = words
+                        .iter()
+                        .zip(p.1.iter())
+                        .enumerate()
+                        .filter(|(_, (a, b))| a != b && **a < 0x400 && **b < 0x400)
+                        .map(|(i, (a, b))| format!("+{:x}:{b}->{a}", i * 4))
+                        .collect();
+                    coop_debug_line(&format!("269 {}->{state}: {}", p.0, ch.join(" ")));
+                }
+                *p = (state, words);
+            }
+        }
+    }
+    let Ok(mut prev) = PREV.try_lock() else {
+        return;
+    };
+    let changed: Vec<String> = keys
+        .iter()
+        .zip(trees.iter())
+        .filter(|(k, _)| !prev.contains(k))
+        .map(|((l, _), (_, lv))| {
+            let tasks: Vec<String> = lv
+                .iter()
+                .map(|(t, ty)| {
+                    format!(
+                        "{ty}({:x},{:x})",
+                        coop_rd::<u64>((t + 0x290) as usize).unwrap_or(0),
+                        coop_rd::<u64>((t + 0x298) as usize).unwrap_or(0)
+                    )
+                })
+                .collect();
+            format!("{}[{}]", coop_tree_name(*l), tasks.join(" "))
+        })
+        .collect();
+    if !changed.is_empty() {
+        coop_debug_line(&format!("arboles {note} {}", changed.join(" ")));
+    }
+    *prev = keys;
+}
+
+/// Frames since the jump task was put on the copy (0 = not watching).
+static COOP_CLONE_WATCH: AtomicU32 = AtomicU32::new(0);
+/// Method used on the last copy jump (see `coop_try_clone_jump`).
+static COOP_CLONE_MODE: AtomicU32 = AtomicU32::new(0);
+
+/// Log how long the cloned jump task stays in the copy's locomotion tree, and what replaces it.
+fn coop_watch_clone(base: u64, rvas: &RvaTable, proxy: u64) {
+    let n = COOP_CLONE_WATCH.load(Ordering::Relaxed);
+    if n == 0 {
+        return;
+    }
+    let Some(learn) = COOP_JUMP_LEARN.try_lock().ok().and_then(|g| *g) else {
+        return;
+    };
+    let Some(ent_id) = (proxy > 0x10000).then(|| coop_rd::<u32>((proxy + rvas.ped_entity_id) as usize)).flatten() else {
+        return;
+    };
+    let levels = coop_tree_addr(base, ent_id, learn.loc).and_then(|t| coop_tree_levels(base, t));
+    let lv: Vec<u16> = levels.as_ref().map(|v| v.iter().map(|x| x.1).collect()).unwrap_or_default();
+    let (st68, st23c) = levels
+        .as_ref()
+        .and_then(|v| v.first())
+        .map(|p| {
+            (
+                coop_rd::<u32>((p.0 + 0x68) as usize).unwrap_or(0),
+                coop_rd::<u32>((p.0 + 0x23c) as usize).unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0));
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if n == 1 {
+        SEEN.store(0, Ordering::Relaxed);
+    }
+    let has = lv.contains(&280);
+    if has {
+        SEEN.fetch_add(1, Ordering::Relaxed);
+    }
+    let seen = SEEN.load(Ordering::Relaxed);
+    if n <= 6 || n % 10 == 0 {
+        coop_debug_line(&format!(
+            "clon-f{n} modo={} arbol={lv:?} +68={st68} +23c={st23c}",
+            COOP_CLONE_MODE.load(Ordering::Relaxed)
+        ));
+    }
+    if (seen > 0 && !has) || n >= 60 {
+        coop_debug_line(&format!(
+            "clon-vida modo={} salto visto {seen} fotogramas, ahora copia-arbol={lv:?}",
+            COOP_CLONE_MODE.load(Ordering::Relaxed)
+        ));
+        COOP_CLONE_WATCH.store(0, Ordering::Relaxed);
+    } else {
+        COOP_CLONE_WATCH.store(n + 1, Ordering::Relaxed);
+    }
+}
+
+/// Experiment: give the copy the game's own jump task, built like the game builds the player's
+/// (same tree and level, its own context pointers). `false` (and a note why) if anything does not
+/// look as expected; nothing is touched then.
+fn coop_try_clone_jump(base: u64, rvas: &RvaTable, proxy: u64) -> bool {
+    let Some(learn) = COOP_JUMP_LEARN.try_lock().ok().and_then(|g| *g) else {
+        coop_dbg_note("clon-sin-aprender");
+        return false;
+    };
+    let Some(ent_id) = (proxy > 0x10000).then(|| coop_rd::<u32>((proxy + rvas.ped_entity_id) as usize)).flatten() else {
+        return false;
+    };
+    let Some(t) = coop_tree_addr(base, ent_id, learn.loc) else {
+        coop_dbg_note("clon-sin-arbol");
+        return false;
+    };
+    let Some(lv) = coop_tree_levels(base, t) else {
+        coop_dbg_note("clon-arbol-raro");
+        return false;
+    };
+    if learn.level as usize > lv.len() || lv.iter().any(|x| x.1 == 280) {
+        coop_dbg_note("clon-nivel");
+        return false;
+    }
+    // Only standing (exactly [269, state]): swapping level 1 under deeper levels crashed the game.
+    // Levels in use (the tree keeps empty slots at the end).
+    let used = lv.iter().rposition(|x| x.0 != 0).map_or(0, |i| i + 1);
+    if lv[0].1 != 269 {
+        coop_debug_line(&format!("clon-sin-269 copia-arbol={:?}", lv.iter().map(|x| x.1).collect::<Vec<_>>()));
+        return false;
+    }
+    // 1 = request only (+0x23c = 1, the state the player's 269 asks for on a jump),
+    // 2 = clone + "in the air" (+0x68 = 1), 3 = both.
+    static MODE: AtomicU32 = AtomicU32::new(0);
+    let mut mode = MODE.fetch_add(1, Ordering::Relaxed) % 3 + 1;
+    // Changing the tree under deeper levels crashed the game: only the request then.
+    if used != 2 {
+        mode = 1;
+    }
+    let parent = lv[0].0;
+    if mode != 2 {
+        let _ = trainer::safe_write::<u32>((parent + 0x23c) as usize, 1);
+    }
+    COOP_CLONE_MODE.store(mode, Ordering::Relaxed);
+    if mode == 1 {
+        coop_debug_line(&format!(
+            "clon-modo 1 (pedir salto +23c=1) copia-arbol={:?}",
+            lv.iter().map(|x| x.1).collect::<Vec<_>>()
+        ));
+        return true;
+    }
+    let (Some(a), Some(b)) = (
+        coop_param_value(base, ent_id, proxy, learn.params[0], 0x290, &lv),
+        coop_param_value(base, ent_id, proxy, learn.params[1], 0x298, &lv),
+    ) else {
+        coop_dbg_note("clon-sin-parametros");
+        return false;
+    };
+    let make: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute((base + COOP_FN_NEW_JUMP) as usize) };
+    let task = make(0, a, b);
+    if task <= 0x10000 || coop_rd::<u64>(task as usize) != Some(base + COOP_VT_JUMP) {
+        coop_dbg_note("clon-crear-fallo");
+        return false;
+    }
+    let set: extern "system" fn(u64, u64, u32) =
+        unsafe { std::mem::transmute((base + COOP_FN_SET_TREE_TASK) as usize) };
+    set(t, task, learn.level);
+    let _ = trainer::safe_write::<u32>((parent + 0x68) as usize, 1);
+    coop_dbg_note("CLON-SALTO");
+    coop_debug_line(&format!("clon-modo {mode} (tarea 280 + en el aire +68=1)"));
+    coop_debug_line(&format!(
+        "clon-salto arbol={} nivel={} p290={a:x} p298={b:x} fuentes={:?} copia-arbol={:?}",
+        coop_tree_name(learn.loc),
+        learn.level,
+        learn.params,
+        lv.iter().map(|x| x.1).collect::<Vec<_>>()
+    ));
+    true
+}
+
+/// Research: who asks the game to build a jump task. The two vtable slots that point at the
+/// jump-task factory (`0x142d740`) are pointed at a spy that notes the callers, then builds it.
+static COOP_JUMP_SPY_BASE: AtomicU64 = AtomicU64::new(0);
+static COOP_JUMP_SPY_ORIG: AtomicU64 = AtomicU64::new(0);
+static COOP_JUMP_SPY_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const COOP_JUMP_FACTORY_SLOTS: [u64; 2] = [0x63d_82d0, 0x63d_8480];
+
+extern "system" fn coop_jump_factory_spy(a: u64, b: u64, c: u64) -> u64 {
+    let base = COOP_JUMP_SPY_BASE.load(Ordering::Relaxed);
+    let orig = COOP_JUMP_SPY_ORIG.load(Ordering::Relaxed);
+    // Return addresses into the game on the stack (a `call` right before each one).
+    let marker = 0u64;
+    let sp = &marker as *const u64 as u64;
+    // Read the stack in 0x100-byte pieces up to where it ends.
+    let mut stack: Vec<u8> = Vec::with_capacity(0x2000);
+    let mut piece = [0u8; 0x100];
+    while stack.len() < 0x2000 && coop_rd_bytes(sp as usize + stack.len(), &mut piece) {
+        stack.extend_from_slice(&piece);
+    }
+    let mut rets: Vec<String> = Vec::new();
+    if !stack.is_empty() {
+        let (lo, hi) = (base + 0x1000, base + 0x5f4_1000);
+        for (i, ch) in stack.chunks_exact(8).enumerate() {
+            let v = u64::from_le_bytes(ch.try_into().unwrap_or([0; 8]));
+            if !(lo..hi).contains(&v) {
+                continue;
+            }
+            let mut pre = [0u8; 7];
+            if !coop_rd_bytes((v - 7) as usize, &mut pre) {
+                continue;
+            }
+            let is_call = pre[2] == 0xe8
+                || (pre[5] == 0xff && (pre[6] >> 3) & 7 == 2)
+                || (pre[4] == 0xff && (pre[5] >> 3) & 7 == 2)
+                || (pre[1] == 0xff && (pre[2] >> 3) & 7 == 2);
+            if is_call {
+                rets.push(format!("{:x}@{:x}", v - base, i * 8));
+            }
+            if rets.len() >= 24 {
+                break;
+            }
+        }
+    }
+    let mut functor = [0u8; 0x30];
+    let _ = coop_rd_bytes(a as usize, &mut functor);
+    let fwords: Vec<String> = functor
+        .chunks_exact(8)
+        .map(|c| format!("{:x}", u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))))
+        .collect();
+    let from_locomotion = rets.iter().take(2).any(|r| r.starts_with("31f8c32@"));
+    if !from_locomotion && let Ok(mut g) = COOP_SPY_JUMP.try_lock() {
+        *g = Some((a, c));
+    }
+    let line = format!("salto-fabrica a={a:x} b={b:x} c={c:x} functor=[{}] pila={}", fwords.join(" "), rets.join(" "));
+    if let Ok(mut l) = COOP_JUMP_SPY_LOG.try_lock()
+        && l.len() < 12
+    {
+        l.push(line);
+    }
+    if orig == 0 {
+        return 0;
+    }
+    let f: extern "system" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(orig as usize) };
+    f(a, b, c)
+}
+
+fn coop_jump_spy_install(base: u64) {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    COOP_JUMP_SPY_BASE.store(base, Ordering::Relaxed);
+    COOP_JUMP_SPY_ORIG.store(base + 0x142_d740, Ordering::Relaxed);
+    let mut n = 0;
+    for slot in COOP_JUMP_FACTORY_SLOTS {
+        let addr = base + slot;
+        if coop_rd::<u64>(addr as usize) != Some(base + 0x142_d740) {
+            continue;
+        }
+        let mut old = 0u32;
+        // SAFETY: an 8-byte vtable slot in the game image; protection restored right after.
+        unsafe {
+            if VirtualProtect(addr as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+                std::ptr::write_volatile(addr as *mut u64, coop_jump_factory_spy as *const () as u64);
+                let mut tmp = 0u32;
+                let _ = VirtualProtect(addr as *const _, 8, old, &mut tmp);
+                n += 1;
+            }
+        }
+    }
+    coop_debug_line(&format!("espia-salto instalado en {n} de 2 huecos"));
+}
+
+fn coop_jump_spy_flush() {
+    let lines: Vec<String> = COOP_JUMP_SPY_LOG.try_lock().map(|mut l| l.drain(..).collect()).unwrap_or_default();
+    for l in lines {
+        coop_debug_line(&l);
+    }
+}
+
+/// The ped's locomotion state graph (component 0x2C, `+0x1FD0`): current state at
+/// `+0x6A8/+0x6B0/+0x6B8`, next state at `+0x7F0/+0x7F8/+0x800` (state definitions carry their
+/// name hash at `+8`), transition flags at `+0x4390..+0x4392`.
+const COOP_MOTION_K: u32 = 0x2c;
+const COOP_MOTION_OFF: u64 = 0x1fd0;
+const COOP_MOTION_FIELDS: [u64; 8] = [0x6a8, 0x6b0, 0x6b8, 0x6c4, 0x7f0, 0x7f8, 0x800, 0x80c];
+
+fn coop_motion_obj(base: u64, rvas: &RvaTable, ped: u64) -> Option<u64> {
+    let ent_id = (ped > 0x10000).then(|| coop_rd::<u32>((ped + rvas.ped_entity_id) as usize)).flatten()?;
+    coop_entity_component(base, ent_id, COOP_MOTION_K).map(|(c, _)| c + COOP_MOTION_OFF)
+}
+
+fn coop_motion_snapshot(obj: u64) -> ([u64; 8], [u8; 3]) {
+    let mut f = [0u64; 8];
+    for (i, o) in COOP_MOTION_FIELDS.iter().enumerate() {
+        f[i] = if *o == 0x6c4 || *o == 0x80c {
+            coop_rd::<u32>((obj + o) as usize).unwrap_or(0) as u64
+        } else {
+            coop_rd::<u64>((obj + o) as usize).unwrap_or(0)
+        };
+    }
+    let mut fl = [0u8; 3];
+    let _ = coop_rd_bytes((obj + 0x4390) as usize, &mut fl);
+    (f, fl)
+}
+
+fn coop_state_hash(def: u64) -> u64 {
+    if def <= 0x10000 { 0 } else { coop_rd::<u64>((def + 8) as usize).unwrap_or(0) }
+}
+
+fn coop_motion_text(f: &[u64; 8], fl: &[u8; 3]) -> String {
+    format!(
+        "actual={:x}({:x}) 6a8={:x} 6b0={:x} sig={:x}({:x}) 7f0={:x} 7f8={:x} 6c4={} 80c={} flags={:?}",
+        f[2],
+        coop_state_hash(f[2]),
+        f[0],
+        f[1],
+        f[6],
+        coop_state_hash(f[6]),
+        f[4],
+        f[5],
+        f[3],
+        f[7],
+        fl
+    )
+}
+
+/// Next-state values seen on the player when the game picked a jump: (+0x7F0, +0x7F8, +0x800,
+/// +0x7F0 was the same as the current +0x6A8).
+static COOP_MOTION_LEARN: Mutex<Option<(u64, u64, u64, bool)>> = Mutex::new(None);
+/// Last jump state definition and data the spy saw being built (`a`, `c`).
+static COOP_SPY_JUMP: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+fn coop_log_motion(base: u64, rvas: &RvaTable, ped: u64) {
+    static PREV: Mutex<Option<([u64; 8], [u8; 3])>> = Mutex::new(None);
+    let Some(obj) = coop_motion_obj(base, rvas, ped) else {
+        return;
+    };
+    let (f, fl) = coop_motion_snapshot(obj);
+    {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let learned_c = COOP_MOTION_LEARN.try_lock().ok().and_then(|g| *g).map(|l| l.2);
+        if learned_c.is_some() && learned_c == Some(f[2]) {
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 90 {
+                let z = trainer::read_entity_basis_and_pos(ped, rvas).map_or(0.0, |b| b.3[2]);
+                coop_debug_line(&format!("yo-en-salto f{n} z={z:.3}"));
+            }
+        } else {
+            N.store(0, Ordering::Relaxed);
+        }
+    }
+    let Ok(mut prev) = PREV.try_lock() else {
+        return;
+    };
+    if prev.as_ref() == Some(&(f, fl)) {
+        return;
+    }
+    let prev_actual = prev.map(|p| p.0[2]);
+    *prev = Some((f, fl));
+    coop_debug_line(&format!("mov yo {}", coop_motion_text(&f, &fl)));
+    let spied = COOP_SPY_JUMP.try_lock().ok().and_then(|g| *g).map(|(a, _)| a);
+    if f[2] != 0 && prev_actual != Some(f[2]) && spied == Some(f[2])
+        && let Ok(mut g) = COOP_MOTION_LEARN.try_lock()
+    {
+        // The jump: graph (+0x6A8), state data (+0x6B0), state definition (+0x6B8).
+        *g = Some((f[0], f[1], f[2], true));
+        coop_debug_line(&format!("mov aprendido: salto {:x}", coop_state_hash(f[2])));
+    }
+}
+
+/// Frames left to log the copy's locomotion graph after a jump request.
+static COOP_MOTION_WATCH: AtomicU32 = AtomicU32::new(0);
+
+/// Experiment: ask the copy's own locomotion graph to go to the jump state (fill in its next state
+/// like the game does for the player), so the game itself builds and plays the real jump.
+/// A jump asked of a copy's graph: (peer, frames left, +0x7F0, +0x7F8, +0x800).
+static COOP_MOTION_PENDING: Mutex<Option<(u32, u32, u64, u64, u64)>> = Mutex::new(None);
+
+/// Each frame while a jump is pending for this copy: done once its graph is in the jump state;
+/// asked again otherwise; the drawn arc if it never gets there.
+fn coop_motion_pending_step(base: u64, rvas: &RvaTable, peer: &crate::coop::RemotePeerRenderState, proxy: u64) {
+    let Ok(mut g) = COOP_MOTION_PENDING.try_lock() else {
+        return;
+    };
+    let Some((pid, left, a, b, c)) = *g else {
+        return;
+    };
+    if pid != peer.peer_id {
+        return;
+    }
+    let Some(obj) = coop_motion_obj(base, rvas, proxy) else {
+        *g = None;
+        return;
+    };
+    let (cur, _) = coop_motion_snapshot(obj);
+    if cur[2] == c {
+        coop_dbg_note("SALTO-REAL");
+        coop_debug_line(&format!("mov copia en salto tras {} intentos", 13 - left));
+        *g = None;
+        drop(g);
+        if let Ok(mut l) = COOP_REAL_JUMPS.try_lock() {
+            l.retain(|e| e.0 != pid);
+            l.push((pid, animal_jump_now_ms()));
+        }
+        return;
+    }
+    if left == 0 {
+        coop_dbg_note("salto-real-fallo");
+        *g = None;
+        drop(g);
+        coop_start_hop(peer, proxy, rvas);
+        return;
+    }
+    let _ = trainer::safe_write::<u64>((obj + 0x7f0) as usize, a);
+    let _ = trainer::safe_write::<u64>((obj + 0x7f8) as usize, b);
+    let _ = trainer::safe_write::<u64>((obj + 0x800) as usize, c);
+    *g = Some((pid, left - 1, a, b, c));
+}
+
+/// Copies playing the game's own jump: (peer, start ms). Walking is held meanwhile.
+static COOP_REAL_JUMPS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+const COOP_REAL_JUMP_MS: u64 = 1200;
+
+/// `true` while this copy plays the game's jump (logs its height and state each frame).
+fn coop_real_jump_step(base: u64, rvas: &RvaTable, peer_id: u32, proxy: u64) -> bool {
+    let Ok(mut l) = COOP_REAL_JUMPS.try_lock() else {
+        return false;
+    };
+    let Some(i) = l.iter().position(|e| e.0 == peer_id) else {
+        return false;
+    };
+    let el = animal_jump_now_ms().saturating_sub(l[i].1);
+    if el >= COOP_REAL_JUMP_MS || proxy <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, proxy) {
+        l.remove(i);
+        drop(l);
+        reset_coop_walk_task(peer_id);
+        coop_debug_line("salto-real fin, vuelve a andar");
+        return false;
+    }
+    drop(l);
+    let z = trainer::read_entity_basis_and_pos(proxy, rvas).map_or(0.0, |b| b.3[2]);
+    let st = coop_motion_obj(base, rvas, proxy).map_or(0, |o| coop_state_hash(coop_motion_snapshot(o).0[2]));
+    coop_debug_line(&format!(
+        "copia-en-salto t={el} z={z:.3} estado={st:x} arbol={}",
+        coop_jump_tree_text(base, rvas, proxy)
+    ));
+    true
+}
+
+fn coop_try_motion_jump(base: u64, rvas: &RvaTable, proxy: u64, peer_id: u32) -> bool {
+    let Some(obj) = coop_motion_obj(base, rvas, proxy) else {
+        coop_dbg_note("mov-sin-grafo");
+        return false;
+    };
+    let (cur, _) = coop_motion_snapshot(obj);
+    let learned = COOP_MOTION_LEARN.try_lock().ok().and_then(|g| *g);
+    let spied = COOP_SPY_JUMP.try_lock().ok().and_then(|g| *g);
+    let _ = spied;
+    // Only the player's own jump (learned while recording); other states the spy saw differ.
+    let Some((v7f0, v7f8, v800, same)) = learned else {
+        coop_dbg_note("mov-sin-aprender");
+        return false;
+    };
+    let (g7f0, g7f8, g800, how) = (if same { cur[0] } else { v7f0 }, v7f8, v800, "aprendido");
+    if cur[0] == 0 || cur[2] == 0 {
+        coop_dbg_note("mov-grafo-vacio");
+        return false;
+    }
+    let _ = trainer::safe_write::<u64>((obj + 0x7f0) as usize, g7f0);
+    let _ = trainer::safe_write::<u64>((obj + 0x7f8) as usize, g7f8);
+    let _ = trainer::safe_write::<u64>((obj + 0x800) as usize, g800);
+    coop_debug_line(&format!(
+        "mov pedir-salto ({how}) 7f0={g7f0:x} 7f8={g7f8:x} 800={g800:x}({:x}); antes copia {}",
+        coop_state_hash(g800),
+        coop_motion_text(&cur, &[0; 3])
+    ));
+    COOP_MOTION_WATCH.store(40, Ordering::Relaxed);
+    if let Ok(mut g) = COOP_MOTION_PENDING.try_lock() {
+        *g = Some((peer_id, 12, g7f0, g7f8, g800));
+    }
+    true
+}
+
+fn coop_watch_motion(base: u64, rvas: &RvaTable, proxy: u64) {
+    let n = COOP_MOTION_WATCH.load(Ordering::Relaxed);
+    if n == 0 {
+        return;
+    }
+    COOP_MOTION_WATCH.store(n - 1, Ordering::Relaxed);
+    if n % 4 != 0 && n < 36 {
+        return;
+    }
+    let Some(obj) = coop_motion_obj(base, rvas, proxy) else {
+        return;
+    };
+    let (f, fl) = coop_motion_snapshot(obj);
+    let tree: Vec<u16> = COOP_JUMP_LEARN
+        .try_lock()
+        .ok()
+        .and_then(|g| *g)
+        .and_then(|l| {
+            let ent_id = coop_rd::<u32>((proxy + rvas.ped_entity_id) as usize)?;
+            coop_tree_addr(base, ent_id, l.loc)
+        })
+        .and_then(|t| coop_tree_levels(base, t))
+        .map(|v| v.iter().map(|x| x.1).collect())
+        .unwrap_or_default();
+    coop_debug_line(&format!("mov copia f{} arbol={tree:?} {}", 40 - n, coop_motion_text(&f, &fl)));
+}
+
+/// The game's script command that gives a ped a movement task by kind (`0x44d6230`): with an
+/// empty first argument it builds the task with the movement-task factory (`0x379cb0`) and hands
+/// it to the ped. Kind 29 is the jump in the air (task 557), the one the player gets on a jump.
+const COOP_FN_MOTION_TASK_CMD: u64 = 0x44d_6230;
+const COOP_MOTION_KIND_JUMP: u32 = 29;
+
+#[repr(C, align(16))]
+struct CoopAligned16([u64; 2]);
+
+fn coop_try_native_jump(base: u64, rvas: &RvaTable, proxy: u64, peer_id: u32) -> bool {
+    let Some(h) = get_entity_script_handle(base, rvas, proxy) else {
+        coop_dbg_note("salto-nativo-sin-handle");
+        return false;
+    };
+    let tree_before = coop_jump_tree_text(base, rvas, proxy);
+    let zero = CoopAligned16([0, 0]);
+    let hd = CoopAligned16(h.0);
+    // SAFETY: (first 16 bytes, ped handle 16 bytes aligned, kind, duration -1 = until done, 2 flags).
+    let cmd: extern "system" fn(*const CoopAligned16, *const CoopAligned16, u32, i32, u8, u8) =
+        unsafe { std::mem::transmute((base + COOP_FN_MOTION_TASK_CMD) as usize) };
+    cmd(&zero, &hd, COOP_MOTION_KIND_JUMP, -1, 0, 0);
+    coop_dbg_note("SALTO-NATIVO");
+    coop_debug_line(&format!(
+        "salto-nativo tipo {COOP_MOTION_KIND_JUMP}: arbol antes {tree_before} despues {}",
+        coop_jump_tree_text(base, rvas, proxy)
+    ));
+    if let Ok(mut l) = COOP_REAL_JUMPS.try_lock() {
+        l.retain(|e| e.0 != peer_id);
+        l.push((peer_id, animal_jump_now_ms()));
+    }
+    true
+}
+
+/// Task types in the ped's locomotion tree (component 0x46, `+0x728`).
+fn coop_jump_tree_text(base: u64, rvas: &RvaTable, ped: u64) -> String {
+    let Some(ent_id) = (ped > 0x10000).then(|| coop_rd::<u32>((ped + rvas.ped_entity_id) as usize)).flatten() else {
+        return "?".into();
+    };
+    coop_tree_addr(base, ent_id, CoopTreeLoc { k: 0x46, ptr: u32::MAX, x: 0x728 })
+        .and_then(|t| coop_tree_levels(base, t))
+        .map(|v| format!("{:?}", v.iter().map(|x| x.1).collect::<Vec<_>>()))
+        .unwrap_or_else(|| "-".into())
+}
+
+/// On foot the copy stands exactly where the peer is (their synced position, height included)
+/// facing their way, every frame: it never paths around anything or gets left behind. Moved with
+/// its physics (so the capsule keeps it there); a plain warp for big jumps in position.
+fn coop_track_peer(base: u64, rvas: &RvaTable, peer: &crate::coop::RemotePeerRenderState, proxy: u64) {
+    if proxy <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, proxy) {
+        return;
+    }
+    let Some((_, _, _, pp)) = trainer::read_entity_basis_and_pos(proxy, rvas) else {
+        return;
+    };
+    let Some((r, f, up, _)) = trainer::read_entity_basis_and_pos(proxy, rvas) else {
+        return;
+    };
+    let p = peer.interp_pos;
+    let (dx, dy, dz) = (p[0] - pp[0], p[1] - pp[1], p[2] - pp[2]);
+    let err = dx.hypot(dy);
+    let speed = peer.vel[0].hypot(peer.vel[1]);
+    // How fast the copy really moves (for the log), from its last position.
+    static PREV: Mutex<Vec<(u64, [f32; 3], Instant)>> = Mutex::new(Vec::new());
+    let now = Instant::now();
+    let (copy_speed, dt) = PREV
+        .try_lock()
+        .ok()
+        .and_then(|mut g| {
+            g.retain(|e| now.duration_since(e.2) < Duration::from_secs(5));
+            let prev = match g.iter_mut().find(|e| e.0 == proxy) {
+                Some(e) => Some(std::mem::replace(e, (proxy, pp, now))),
+                None => {
+                    g.push((proxy, pp, now));
+                    None
+                }
+            };
+            prev.map(|(_, q, t)| {
+                let dt = now.duration_since(t).as_secs_f32().max(0.001);
+                ((pp[0] - q[0]).hypot(pp[1] - q[1]) / dt, dt.min(0.1))
+            })
+        })
+        .unwrap_or((0.0, 0.03));
+    static N: AtomicU32 = AtomicU32::new(0);
+    if speed > 0.3 && N.fetch_add(1, Ordering::Relaxed) % 12 == 0 {
+        coop_debug_line(&format!("ritmo red={speed:.2} copia={copy_speed:.2} error={err:.2} dz={dz:.2}"));
+    }
+    // Too far to walk back in step: put it there (sooner when they are slow, a jump of a few
+    // metres reads better than a copy sliding after them for seconds).
+    let snap_at = (4.0 + speed * 0.5).min(8.0);
+    if err > snap_at || dz.abs() > 3.0 {
+        coop_dbg_note("recolocar");
+        let _ = move_coop_entity_smooth(base, rvas, proxy, rvas.ped_pool, p, peer.interp_heading_deg);
+        return;
+    }
+    if speed > 0.35 {
+        // Moving: its walk does the moving; this only trims the gap, never faster than about a
+        // third of their pace (more looked like gliding: bigger gaps are closed by a faster gait
+        // or a snap), height only when it is clearly off (a step, a ledge they went up).
+        if err > 0.3 || dz.abs() > 0.4 {
+            let step = (err * 0.08).min((0.3 + speed * 0.35) * dt);
+            let k = step / err.max(0.001);
+            let z = if dz.abs() > 0.4 { pp[2] + dz * 0.2 } else { pp[2] };
+            coop_nudge_ped(proxy, (r, f, up), [pp[0] + dx * k, pp[1] + dy * k, z]);
+        }
+        return;
+    }
+    // Standing: onto their spot and turned their way, smoothly.
+    let cur_h = (-f[0]).atan2(f[1]).to_degrees();
+    let dh = (peer.interp_heading_deg - cur_h + 540.0).rem_euclid(360.0) - 180.0;
+    if err < 0.03 && dh.abs() < 1.0 {
+        return;
+    }
+    let h = cur_h + dh * 0.2;
+    let (s, c) = h.to_radians().sin_cos();
+    let z = if dz.abs() > 0.4 { p[2] } else { pp[2] };
+    // The last few centimetres only; farther away it walks there (step_coop_walk_sync).
+    let kp = if err > 0.8 { 0.03 } else { 0.15 };
+    coop_nudge_ped(proxy, ([c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]), [pp[0] + dx * kp, pp[1] + dy * kp, z]);
+}
+
+/// Rising edge of a peer's jump flag (`true` once per jump).
+fn coop_jump_edge(peer_id: u32, now: bool) -> bool {
+    static PREV: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let Ok(mut list) = PREV.try_lock() else {
+        return false;
+    };
+    match list.iter_mut().find(|(p, _)| *p == peer_id) {
+        Some(e) => {
+            let rose = now && !e.1;
+            e.1 = now;
+            rose
+        }
+        None => {
+            if list.len() > 64 {
+                list.clear();
+            }
+            list.push((peer_id, now));
+            now
+        }
+    }
+}
+
+/// Local jump for the Co-Op packet: the jump button was just pressed on foot (kept 0.5 s).
+fn coop_local_jump_latch(on_foot: bool, z: f32, vz: f32) -> bool {
+    static PREV_KEY: AtomicBool = AtomicBool::new(false);
+    static PREV_PAD: AtomicBool = AtomicBool::new(false);
+    static PREV_LL: AtomicU32 = AtomicU32::new(0);
+    static UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_JUMP_MS: AtomicU64 = AtomicU64::new(0);
+    static RECENT_Z: Mutex<VecDeque<(u64, f32)>> = Mutex::new(VecDeque::new());
+    coop_ll_keyboard_start();
+    let now = animal_jump_now_ms();
+    let key = crate::real_key_down(0x20);
+    let pad = pad_btn(PAD_X);
+    let ll = COOP_LL_SPACE_PRESSES.load(Ordering::Relaxed);
+    let key_edge = key && !PREV_KEY.swap(key, Ordering::Relaxed);
+    let pad_edge = pad && !PREV_PAD.swap(pad, Ordering::Relaxed);
+    let ll_edge = PREV_LL.swap(ll, Ordering::Relaxed) != ll;
+    static LAST_UP_MS: AtomicU64 = AtomicU64::new(0);
+    if vz > 0.5 {
+        LAST_UP_MS.store(now, Ordering::Relaxed);
+    }
+    let up_ms = LAST_UP_MS.load(Ordering::Relaxed);
+    // Up-then-down bump, or rose more than 0.25 m within 0.4 s: a jump or a vault.
+    let mut rose = vz < -0.4 && up_ms != 0 && now.saturating_sub(up_ms) < 400;
+    if let Ok(mut q) = RECENT_Z.try_lock() {
+        q.push_back((now, z));
+        while q.front().is_some_and(|(t, _)| now.saturating_sub(*t) > 400) {
+            q.pop_front();
+        }
+        let min_z = q.iter().map(|(_, z)| *z).fold(f32::INFINITY, f32::min);
+        rose |= z - min_z > 0.25;
+        if !on_foot {
+            q.clear();
+        }
+    }
+    let pressed = key_edge || pad_edge || ll_edge;
+    if on_foot && (pressed || rose) && now.saturating_sub(LAST_JUMP_MS.load(Ordering::Relaxed)) > 700 {
+        LAST_JUMP_MS.store(now, Ordering::Relaxed);
+        UNTIL_MS.store(now + 500, Ordering::Relaxed);
+        coop_dbg_note(if ll_edge {
+            "yo-salto-gancho"
+        } else if key_edge {
+            "yo-salto-tecla"
+        } else if pad_edge {
+            "yo-salto-mando"
+        } else {
+            "yo-salto-altura"
+        });
+    }
+    on_foot && now < UNTIL_MS.load(Ordering::Relaxed)
+}
+
+/// Space presses seen by low-level input hooks (larp hides keys and mouse buttons from the normal
+/// reads). `_FG` only counts presses while the game window is in front.
+static COOP_LL_SPACE_ANY: AtomicU32 = AtomicU32::new(0);
+static COOP_LL_SPACE_PRESSES: AtomicU32 = AtomicU32::new(0);
+/// E presses (game window in front): picking up a thing another player dropped.
+static COOP_LL_E_PRESSES: AtomicU32 = AtomicU32::new(0);
+/// Right mouse button held (game window in front).
+static COOP_LL_RMB: AtomicBool = AtomicBool::new(false);
+/// Left mouse button held (game window in front).
+static COOP_LL_LMB: AtomicBool = AtomicBool::new(false);
+/// We aim / fire right now (for the NPC reactions the host orders).
+static COOP_LOCAL_AIM: AtomicBool = AtomicBool::new(false);
+static COOP_LOCAL_SHOOT: AtomicBool = AtomicBool::new(false);
+
+/// Firing (on foot, a weapon in hand, trigger pressed), held 0.4 s after the last press so the
+/// 20 Hz packets cannot miss a single shot.
+fn coop_local_shoot_latch(pressed: bool) -> bool {
+    static UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+    let now = coop_now_ms();
+    if pressed {
+        UNTIL_MS.store(now + 400, Ordering::Relaxed);
+    }
+    now < UNTIL_MS.load(Ordering::Relaxed)
+}
+
+/// Last time we attacked anything (trigger / attack button, or driving fast enough to run someone
+/// over), `coop_now_ms`; 0 = never.
+static COOP_LOCAL_ATTACK_MS: AtomicU64 = AtomicU64::new(0);
+/// Last time a player's copy here was given rounds to fire (its bullets are real here).
+static COOP_PROXY_FIRED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// We attacked in the last 5 s (a thrown grenade goes off a few seconds later).
+fn coop_local_attacked_recently() -> bool {
+    let t = COOP_LOCAL_ATTACK_MS.load(Ordering::Relaxed);
+    t != 0 && coop_now_ms().saturating_sub(t) < 5000
+}
+
+/// Shots we have fired in all (wraps; the others fire the difference): every round that leaves
+/// the clip of the gun in hand. A gun whose clip never goes down (cannot be read, or never runs
+/// out) counts about 6 a second while the trigger is held instead.
+fn coop_local_shots(base: u64, rvas: &RvaTable, armed: bool, trigger: bool) -> u16 {
+    struct St {
+        count: u16,
+        wep: u64,
+        clip: i32,
+        /// This gun's clip has been seen going down (so the count is exact).
+        moves: bool,
+        press_at: Option<Instant>,
+        last_drop: Option<Instant>,
+        last_fake: Option<Instant>,
+    }
+    static ST: Mutex<St> = Mutex::new(St {
+        count: 0,
+        wep: 0,
+        clip: 0,
+        moves: false,
+        press_at: None,
+        last_drop: None,
+        last_fake: None,
+    });
+    let mut s = ST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let cur = if armed {
+        get_active_weapon_mgr_and_cur(base, rvas).map_or(0, |(_, c)| c)
+    } else {
+        0
+    };
+    if cur <= 0x10000 {
+        s.wep = 0;
+        s.press_at = None;
+        return s.count;
+    }
+    let (clip, _) = read_weapon_clip_counts(cur, rvas);
+    if cur != s.wep {
+        // Another gun in hand: its clip is the new reference (a switch is no shot).
+        s.wep = cur;
+        s.clip = clip;
+        s.moves = false;
+        s.press_at = None;
+        return s.count;
+    }
+    if clip < s.clip {
+        // Reloading only goes up; down = rounds fired (a few per frame at most).
+        let d = (s.clip - clip).min(10) as u16;
+        s.count = s.count.wrapping_add(d);
+        s.moves = true;
+        s.last_drop = Some(now);
+    }
+    s.clip = clip;
+    if trigger {
+        let since = *s.press_at.get_or_insert(now);
+        let dropped_lately = s.last_drop.is_some_and(|t| now.duration_since(t) < Duration::from_millis(600));
+        if !s.moves
+            && !dropped_lately
+            && now.duration_since(since) >= Duration::from_millis(250)
+            && s.last_fake.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(160))
+        {
+            s.count = s.count.wrapping_add(1);
+            s.last_fake = Some(now);
+        }
+    } else {
+        s.press_at = None;
+    }
+    s.count
+}
+
+/// What our crosshair is on: a ray from the camera along its view (250 m at most).
+fn coop_local_aim_point(base: u64, rvas: &RvaTable, ped: u64) -> Option<[f32; 3]> {
+    let (_, f, _, p) = trainer::read_camera_mat34(base, rvas)?;
+    let l = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+    if !(0.5..2.0).contains(&l) || !p.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let d = [f[0] / l, f[1] / l, f[2] / l];
+    const RANGE: f32 = 250.0;
+    Some(
+        worldprobe_raycast_camera(base, rvas, ped, p, d, RANGE)
+            .map_or([p[0] + d[0] * RANGE, p[1] + d[1] * RANGE, p[2] + d[2] * RANGE], |h| h.0),
+    )
+}
+
+/// A player's shots waiting for its copy here to fire them.
+struct CoopShotState {
+    peer_id: u32,
+    /// Rounds still to fire.
+    pending: u32,
+    /// When shots last came in.
+    rx_at: Option<Instant>,
+    /// Rounds put in the copy's clip last frame (what is missing from it now was fired).
+    fed: i32,
+    /// When the copy last fired one (or was first given some): no progress for long = drop them.
+    progress_at: Option<Instant>,
+    /// The copy's clip can be read back (`None` = not known yet).
+    readable: Option<bool>,
+    /// For the log: when the first of a burst came in, and the shots fired.
+    burst_at: Option<Instant>,
+    fired: u32,
+}
+
+static COOP_SHOTS: Mutex<Vec<CoopShotState>> = Mutex::new(Vec::new());
+
+/// New shots of a peer (`n`): returns whether its copy is shooting now (rounds to fire, or a shot
+/// in the last 0.8 s, so the stance holds between shots).
+fn coop_shots_in(peer_id: u32, n: u32) -> bool {
+    let Ok(mut list) = COOP_SHOTS.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    let i = match list.iter().position(|e| e.peer_id == peer_id) {
+        Some(i) => i,
+        None => {
+            if n == 0 {
+                return false;
+            }
+            if list.len() > 16 {
+                list.remove(0);
+            }
+            list.push(CoopShotState {
+                peer_id,
+                pending: 0,
+                rx_at: None,
+                fed: 0,
+                progress_at: None,
+                readable: None,
+                burst_at: None,
+                fired: 0,
+            });
+            list.len() - 1
+        }
+    };
+    let e = &mut list[i];
+    if n > 0 {
+        if e.pending == 0 {
+            e.burst_at = Some(now);
+            e.fired = 0;
+        }
+        e.pending = (e.pending + n).min(60);
+        e.rx_at = Some(now);
+    }
+    // Shots its copy could not fire (it was running, jumping...): never fired late.
+    let quiet = e.rx_at.map_or(Duration::MAX, |t| now.duration_since(t));
+    if e.pending > 0
+        && ((e.progress_at.is_none() && quiet > Duration::from_millis(1500)) || quiet > Duration::from_secs(3))
+    {
+        coop_debug_line(&format!("disparos: {} sin disparar (la copia no estaba apuntando)", e.pending));
+        e.pending = 0;
+    }
+    e.pending > 0 || e.rx_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(800))
+}
+
+/// The gun in a copy's hand (`CWeapon*`), 0 if none.
+fn coop_proxy_weapon(base: u64, rvas: &RvaTable, proxy: u64) -> u64 {
+    if rvas.fn_get_ped_weapon_mgr == 0 || rvas.fn_get_current_weapon == 0 {
+        return 0;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((proxy + rvas.ped_entity_id) as usize) else {
+        return 0;
+    };
+    let get_mgr: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_weapon_mgr) as usize) };
+    let mgr = get_mgr(ent_id);
+    if mgr < 0x10000 {
+        return 0;
+    }
+    let get_cur: extern "system" fn(u64, u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_current_weapon) as usize) };
+    let w = get_cur(mgr + rvas.wep_mgr_active_slot, 0);
+    if w > 0x10000 { w } else { 0 }
+}
+
+/// While the copy aims (in combat at its anchor): exactly the rounds the player fired go in its
+/// clip, so its own gun fires them for real (flash, sound, tracer, impact, broken glass); none
+/// otherwise, so it never shoots by itself.
+fn coop_feed_proxy_clip(base: u64, rvas: &RvaTable, peer_id: u32, proxy: u64) {
+    if rvas.fn_set_ammo_in_clip == 0 {
+        return;
+    }
+    let w = coop_proxy_weapon(base, rvas, proxy);
+    if w == 0 {
+        return;
+    }
+    // SAFETY: verified 3-arg `CWeapon::SetAmmoInClip(CWeapon*, i32 count, i32 slot_idx=-1)`.
+    let set_clip: extern "system" fn(u64, i32, i32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ammo_in_clip) as usize) };
+    let Ok(mut list) = COOP_SHOTS.lock() else {
+        set_clip(w, 0, -1);
+        return;
+    };
+    let Some(e) = list.iter_mut().find(|e| e.peer_id == peer_id) else {
+        set_clip(w, 0, -1);
+        return;
+    };
+    let now = Instant::now();
+    let (clip, max_clip) = read_weapon_clip_counts(w, rvas);
+    if e.fed > 0 {
+        let fired = if e.readable == Some(true) {
+            u32::try_from((e.fed - clip).max(0)).unwrap_or(0)
+        } else {
+            // Clip cannot be read back: about 8 a second while it has rounds.
+            u32::from(e.progress_at.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(125)))
+        };
+        if fired > 0 {
+            e.pending = e.pending.saturating_sub(fired);
+            e.progress_at = Some(now);
+            e.fired += fired;
+            if e.fired == fired
+                && let Some(b) = e.burst_at
+            {
+                coop_debug_line(&format!(
+                    "disparos: la copia dispara ({} ms después de llegar)",
+                    now.duration_since(b).as_millis()
+                ));
+            }
+        }
+    }
+    if e.pending > 0 && e.progress_at.is_some_and(|t| now.duration_since(t) > Duration::from_millis(1500)) {
+        coop_debug_line(&format!("disparos: la copia no disparó {} (se descartan)", e.pending));
+        e.pending = 0;
+    }
+    let cap = if max_clip > 0 { max_clip.min(30) } else { 30 };
+    let want = i32::try_from(e.pending).unwrap_or(0).min(cap);
+    set_clip(w, want, -1);
+    if want > 0 {
+        if e.readable.is_none() {
+            let back = read_weapon_clip_counts(w, rvas).0;
+            e.readable = Some(back == want);
+            coop_debug_line(&format!(
+                "disparos: cargador de la copia {}",
+                if back == want { "legible" } else { "no legible (se dispara por tiempo)" }
+            ));
+        }
+        if e.progress_at.is_none() {
+            e.progress_at = Some(now);
+        }
+        COOP_PROXY_FIRED_MS.store(coop_now_ms().max(1), Ordering::Relaxed);
+    } else {
+        e.progress_at = None;
+        if e.fired > 0 && e.burst_at.is_some() {
+            coop_debug_line(&format!("disparos: ráfaga de {} disparos hecha", e.fired));
+            e.burst_at = None;
+        }
+    }
+    e.fed = want;
+}
+
+fn coop_now_ms() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+/// 0 = not started, 1 = hooks installed, otherwise 1000 + Windows error code.
+static COOP_LL_STATUS: AtomicU32 = AtomicU32::new(0);
+
+fn coop_game_in_front() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging as wm;
+    let fg = unsafe { wm::GetForegroundWindow() };
+    let mut pid = 0u32;
+    unsafe { wm::GetWindowThreadProcessId(fg, Some(&mut pid)) };
+    pid == unsafe { GetCurrentProcessId() }
+}
+
+unsafe extern "system" fn coop_ll_kb_proc(
+    code: i32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging as wm;
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    if code >= 0 && lparam.0 != 0 {
+        // SAFETY: for WH_KEYBOARD_LL, lParam points to a KBDLLHOOKSTRUCT.
+        let k = unsafe { &*(lparam.0 as *const wm::KBDLLHOOKSTRUCT) };
+        if k.vkCode == 0x45 {
+            static E_DOWN: AtomicBool = AtomicBool::new(false);
+            let msg = wparam.0 as u32;
+            if msg == wm::WM_KEYDOWN || msg == wm::WM_SYSKEYDOWN {
+                if !E_DOWN.swap(true, Ordering::Relaxed) && coop_game_in_front() {
+                    COOP_LL_E_PRESSES.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if msg == wm::WM_KEYUP || msg == wm::WM_SYSKEYUP {
+                E_DOWN.store(false, Ordering::Relaxed);
+            }
+        }
+        if k.vkCode == 0x20 {
+            let msg = wparam.0 as u32;
+            if msg == wm::WM_KEYDOWN || msg == wm::WM_SYSKEYDOWN {
+                if !DOWN.swap(true, Ordering::Relaxed) {
+                    COOP_LL_SPACE_ANY.fetch_add(1, Ordering::Relaxed);
+                    if coop_game_in_front() {
+                        COOP_LL_SPACE_PRESSES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            } else if msg == wm::WM_KEYUP || msg == wm::WM_SYSKEYUP {
+                DOWN.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    unsafe { wm::CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn coop_ll_mouse_proc(
+    code: i32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging as wm;
+    if code >= 0 {
+        match wparam.0 as u32 {
+            wm::WM_RBUTTONDOWN => COOP_LL_RMB.store(coop_game_in_front(), Ordering::Relaxed),
+            wm::WM_RBUTTONUP => COOP_LL_RMB.store(false, Ordering::Relaxed),
+            wm::WM_LBUTTONDOWN => COOP_LL_LMB.store(coop_game_in_front(), Ordering::Relaxed),
+            wm::WM_LBUTTONUP => COOP_LL_LMB.store(false, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+    unsafe { wm::CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn coop_ll_keyboard_start() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("ezs-input".into()).spawn(|| {
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::UI::WindowsAndMessaging as wm;
+        // Global low-level hooks need a module handle (NULL fails with ERROR_HOOK_NEEDS_HMOD).
+        let hmod = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null())
+        };
+        let hinst = Some(HINSTANCE(hmod as *mut core::ffi::c_void));
+        let kb = unsafe { wm::SetWindowsHookExW(wm::WH_KEYBOARD_LL, Some(coop_ll_kb_proc), hinst, 0) };
+        let ms = unsafe { wm::SetWindowsHookExW(wm::WH_MOUSE_LL, Some(coop_ll_mouse_proc), hinst, 0) };
+        match &kb {
+            Ok(_) => COOP_LL_STATUS.store(1, Ordering::Relaxed),
+            Err(e) => COOP_LL_STATUS.store(1000 + (e.code().0 as u32 & 0xFFFF), Ordering::Relaxed),
+        }
+        if kb.is_err() && ms.is_err() {
+            return;
+        }
+        let mut msg = wm::MSG::default();
+        while unsafe { wm::GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            unsafe {
+                let _ = wm::TranslateMessage(&msg);
+                wm::DispatchMessageW(&msg);
+            }
+        }
+        if let Ok(h) = kb {
+            let _ = unsafe { wm::UnhookWindowsHookEx(h) };
+        }
+        if let Ok(h) = ms {
+            let _ = unsafe { wm::UnhookWindowsHookEx(h) };
+        }
+    });
+}
+
+/// Aim flag with a 0.6 s hold, so a short gap does not drop the copy's aim and restart it.
+fn coop_aim_hold(peer_id: u32, aiming: bool) -> bool {
+    static LAST: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    let now = animal_jump_now_ms();
+    let Ok(mut list) = LAST.try_lock() else {
+        return aiming;
+    };
+    let idx = match list.iter().position(|(p, _)| *p == peer_id) {
+        Some(i) => i,
+        None => {
+            if list.len() > 64 {
+                list.clear();
+            }
+            list.push((peer_id, 0));
+            list.len() - 1
+        }
+    };
+    if aiming {
+        list[idx].1 = now;
+        return true;
+    }
+    list[idx].1 != 0 && now.saturating_sub(list[idx].1) < 600
+}
+
+/// The peer's invisible walk anchor (also used as the aim target while they aim).
+fn coop_walk_anchor_ped(base: u64, rvas: &RvaTable, peer_id: u32, proxy: u64) -> u64 {
+    let Ok(list) = COOP_WALK_ANCHORS.try_lock() else {
+        return 0;
+    };
+    list.iter()
+        .find(|a| a.peer_id == peer_id)
+        .map(|a| a.anchor)
+        .filter(|&a| a > 0x10000 && a != proxy && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, a))
+        .unwrap_or(0)
+}
+
+/// Empties the proxy's loaded clip so its aiming AI can never fire a shot of its own.
+fn coop_empty_proxy_clip(base: u64, rvas: &RvaTable, proxy: u64) {
+    if rvas.fn_set_ammo_in_clip == 0 || proxy <= 0x10000 {
+        return;
+    }
+    let w = coop_proxy_weapon(base, rvas, proxy);
+    if w == 0 {
+        return;
+    }
+    // SAFETY: verified 3-arg `CWeapon::SetAmmoInClip(CWeapon*, i32 count, i32 slot_idx=-1)`.
+    let set_clip: extern "system" fn(u64, i32, i32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ammo_in_clip) as usize) };
+    set_clip(w, 0, -1);
+}
+
+/// Standing peer aims: the proxy really raises its gun at a point 25 m ahead in their aim
+/// direction (the game's own combat aiming, at the invisible anchor), without moving and with
+/// an empty clip so it never shoots by itself. Falls back to the weapon-ready stance.
+/// Returns `false` while the proxy still has to walk to the spot (the caller walks it).
+fn step_coop_aim_pose(
+    base: u64,
+    rvas: &RvaTable,
+    peer: &crate::coop::RemotePeerRenderState,
+    proxy: u64,
+    anim: (u32, u32),
+    shoot: bool,
+) -> bool {
+    let was = coop_aim_state(peer.peer_id, None);
+    let Some((_, _, _, pp)) = trainer::read_entity_basis_and_pos(proxy, rvas) else {
+        return was;
+    };
+    let err = (pp[0] - peer.interp_pos[0]).hypot(pp[1] - peer.interp_pos[1]);
+    // Firing: take the stance even a few metres off (it is put on their spot), or the shots of a
+    // player walking while firing would never be seen.
+    if !was && err > if shoot { 3.0 } else { 1.2 } {
+        coop_dbg_note("apuntar-espera");
+        return false;
+    }
+    let (s, c) = peer.interp_heading_deg.to_radians().sin_cos();
+    let spot = [peer.interp_pos[0], peer.interp_pos[1], pp[2]];
+    // The anchor it aims (and fires) at: on the line from its chest to what their crosshair is on,
+    // so the bullets carry on to that very point (up or down too); 8 m straight ahead without one.
+    let chest = [spot[0], spot[1], pp[2] + 0.5];
+    let aim_at = match peer.aim_point {
+        Some(ap) => {
+            let d = [ap[0] - chest[0], ap[1] - chest[1], ap[2] - chest[2]];
+            let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if l > 1.5 && l.is_finite() {
+                let k = l.min(25.0) / l;
+                [chest[0] + d[0] * k, chest[1] + d[1] * k, chest[2] + d[2] * k - 0.3]
+            } else {
+                [spot[0] - s * 8.0, spot[1] + c * 8.0, pp[2] + 0.6]
+            }
+        }
+        None => [spot[0] - s * 8.0, spot[1] + c * 8.0, pp[2] + 0.6],
+    };
+    let anchor = coop_walk_anchor_ped(base, rvas, peer.peer_id, proxy);
+    if anchor > 0x10000 {
+        let _ = move_coop_entity_smooth(
+            base,
+            rvas,
+            anchor,
+            rvas.ped_pool,
+            aim_at,
+            peer.interp_heading_deg + 180.0,
+        );
+        coop_feed_proxy_clip(base, rvas, peer.peer_id, proxy);
+        if !was {
+            // Its own bullets fly at the anchor: it must never be hurt by them.
+            let _ = call_damage_proof(base, rvas, anchor, true);
+            // Stand on their exact spot facing the aim direction (no freeze, no guard area: both kept
+            // the gun down), held there below,
+            // then aim at the anchor 8 m ahead.
+            let _ = move_coop_entity_smooth(base, rvas, proxy, rvas.ped_pool, spot, peer.interp_heading_deg);
+            coop_clear_ped_tasks(base, rvas, proxy);
+            if rvas.fn_set_ped_combat_movement != 0
+                && let Some(h) = get_entity_script_handle(base, rvas, proxy)
+            {
+                // `0 = stationary`: aim from the spot, never advance or take cover.
+                let set_mv: extern "system" fn(*const trainer::ScriptHandle, u32) =
+                    unsafe { std::mem::transmute((base + rvas.fn_set_ped_combat_movement) as usize) };
+                set_mv(&h, 0);
+            }
+            if issue_task_combat_ped(base, rvas, proxy, anchor) {
+                coop_dbg_note("APUNTA-combate");
+                coop_aim_state(peer.peer_id, Some(true));
+                return true;
+            }
+            coop_dbg_note("combate-fallo");
+        } else {
+            if err > 0.25
+                && let Some((_, f, _, _)) = trainer::read_entity_basis_and_pos(proxy, rvas)
+            {
+                let _ = move_coop_entity_smooth(base, rvas, proxy, rvas.ped_pool, spot, heading_from_fwd(f));
+                coop_dbg_note("apuntar-sujeta");
+            }
+            return true;
+        }
+    }
+    if anchor <= 0x10000 {
+        coop_dbg_note("apuntar-sin-ancla");
+    }
+    // Fallback: weapon-ready stance facing their aim direction.
+    if !was && ensure_clip_dict_ready(base, rvas, anim.0) {
+        coop_dbg_note("apuntar-postura");
+        let _ = move_coop_entity_smooth(base, rvas, proxy, rvas.ped_pool, pp, peer.interp_heading_deg);
+        coop_clear_ped_tasks(base, rvas, proxy);
+        let params = PlayAnimParams::new(anim.0, anim.1, true, false, false);
+        if dispatch_scripted_anim_now(base, rvas, proxy, &params) {
+            coop_aim_state(peer.peer_id, Some(true));
+        }
+    }
+    true
+}
+
+fn coop_clear_ped_tasks(base: u64, rvas: &RvaTable, ped: u64) {
+    if rvas.fn_clear_ped_tasks != 0 && ped > 0x10000 {
+        let clr: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(ped);
+    }
+}
+
+/// `Ride in Peer's Vehicle`: seats the local player in a free passenger seat of the copy of the
+/// vehicle the peer is driving. Returns `false` when there is none or no seat is free.
+fn apply_coop_ride_with_peer(base: u64, rvas: &RvaTable) -> bool {
+    let Some((_, veh)) = crate::coop::first_peer_vehicle() else {
+        return false;
+    };
+    if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
+        return false;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return false;
+    };
+    let ok = seat_ped_in_any_passenger_seat(base, rvas, ped, veh);
+    if ok {
+        // Flag the very next packet, before the peer loop notices: no copy-car flash on their side.
+        COOP_LOCAL_RIDING.store(true, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// Peers whose vehicle was found inside ours (shared ride without the flag). `set == None` reads.
+fn coop_ride_sticky(peer_id: u32, set: Option<bool>) -> bool {
+    static STICKY: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let Ok(mut list) = STICKY.try_lock() else {
+        return false;
+    };
+    match set {
+        None => list.contains(&peer_id),
+        Some(true) => {
+            if !list.contains(&peer_id) {
+                list.push(peer_id);
+            }
+            true
+        }
+        Some(false) => {
+            list.retain(|&p| p != peer_id);
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Experimental host-authoritative world sync ("the host is the server"): the host sends the
+// NPCs, traffic and police around every player (`coop_world`), the client empties its own world
+// and shows copies of the host's entities.
+// ---------------------------------------------------------------------------
+
+/// Traffic is sent from this far (the game keeps cars ~200-250 m around the player): at 150 km/h
+/// that is 5 s of road ahead, so cars never pop in close.
+const WORLD_VEH_RADIUS: f32 = 230.0;
+/// People matter less far away (and cost more to create): a shorter radius.
+const WORLD_PED_RADIUS: f32 = 140.0;
+const WORLD_MAX_PEDS: usize = 50;
+const WORLD_MAX_VEHS: usize = 48;
+/// Farther than this from every player, an entity is sent on every other snapshot (~6 Hz; the
+/// client's curve fills the gap) to keep the upload low.
+const WORLD_NEAR: f32 = 90.0;
+/// A player this far from the host has no host traffic around them (the host's game only fills
+/// its own surroundings): their own game makes the traffic there instead.
+pub(crate) const WORLD_SPLIT_DIST: f32 = 400.0;
+/// Pseudo peer ids for world vehicles going through the async Co-Op vehicle spawner.
+const WORLD_VEH_PID_BIT: u32 = 0x8000_0000;
+
+fn world_ent_id(ptr: u64) -> u32 {
+    let h = ((ptr ^ (ptr >> 29)) as u32) & 0x7FFF_FFFF;
+    h.max(1)
+}
+
+fn heading_from_fwd(fwd: [f32; 3]) -> f32 {
+    (-fwd[0]).atan2(fwd[1]).to_degrees()
+}
+
+/// Host: scan around every player and hand a snapshot to the socket thread (10 Hz).
+fn step_coop_world_host(
+    base: u64,
+    rvas: &RvaTable,
+    tick: u64,
+    local_ped: u64,
+    local_veh: u64,
+    peers: &[crate::coop::RemotePeerRenderState],
+) {
+    static PREV: Mutex<Option<HashMap<u64, ([f32; 3], Instant)>>> = Mutex::new(None);
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    // ~12 snapshots a second (every 3rd frame): smoother copies on the other side.
+    if tick % 3 != 0
+        || crate::coop::current_mode() != crate::coop::COOP_MODE_HOST
+        || !crate::coop_world::host_share_enabled()
+        || peers.is_empty()
+    {
+        return;
+    }
+    let Some((_, _, _, my_pos)) = trainer::read_entity_basis_and_pos(local_ped, rvas) else {
+        return;
+    };
+    let mut centers = vec![my_pos];
+    let mut exclude = vec![local_ped, local_veh];
+    for p in peers {
+        let c = if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos };
+        // Far away players run their own traffic (nothing of ours is out there anyway).
+        if (c[0] - my_pos[0]).hypot(c[1] - my_pos[1]) < WORLD_SPLIT_DIST {
+            centers.push(c);
+        }
+        exclude.push(p.spawned_ped_ptr);
+        exclude.push(p.spawned_veh_ptr);
+    }
+    if let Ok(list) = COOP_WALK_ANCHORS.try_lock() {
+        exclude.extend(list.iter().map(|a| a.anchor));
+    }
+    // The invisible peds holding the guns of copied dropped weapons are not NPCs.
+    if let Ok(list) = COOP_ITEM_HOLDERS.try_lock() {
+        exclude.extend(list.iter().copied());
+    }
+    exclude.retain(|&e| e > 0x10000);
+
+    // Odd snapshots skip what is far from everyone (sent at ~6 Hz instead of ~12 Hz).
+    let full = SEQ.load(Ordering::Relaxed) % 2 == 0;
+    // What was sent last time keeps its place (30 m head start), so entities at the edge of the
+    // area / of the cap don't drop out and come back every snapshot (cars popping on the client).
+    static SENT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let prev_sent: Vec<u64> = SENT.lock().map(|v| v.clone()).unwrap_or_default();
+    let gather = |pool: u64, cap: usize, radius: f32| -> Vec<u64> {
+        let mut all: Vec<(f32, u64)> = Vec::new();
+        for c in &centers {
+            for (d, e) in trainer::find_nearby_entities_in_pool(base, rvas, pool, *c, radius, &exclude, cap + 16) {
+                match all.iter_mut().find(|(_, x)| *x == e) {
+                    Some(slot) => slot.0 = slot.0.min(d),
+                    None => all.push((d, e)),
+                }
+            }
+        }
+        let rank = |d: f32, e: u64| if prev_sent.contains(&e) { d - 30.0 } else { d };
+        all.sort_by(|a, b| rank(a.0, a.1).total_cmp(&rank(b.0, b.1)));
+        all.into_iter()
+            .take(cap)
+            .filter(|(d, _)| full || *d < WORLD_NEAR)
+            .map(|(_, e)| e)
+            .collect()
+    };
+    let peds = gather(rvas.ped_pool, WORLD_MAX_PEDS, WORLD_PED_RADIUS);
+    let mut vehs = gather(rvas.vehicle_pool, WORLD_MAX_VEHS, WORLD_VEH_RADIUS);
+    if full && let Ok(mut sent) = SENT.lock() {
+        sent.clear();
+        sent.extend(peds.iter().chain(vehs.iter()).copied());
+    }
+    // Vehicles that carry a sent ped must be sent too (so it can sit in it on the client).
+    let ped_vehs: Vec<(u64, Option<u64>)> = peds
+        .iter()
+        .map(|&p| (p, read_ped_vehicle_ptr(base, rvas, p).filter(|v| !exclude.contains(v))))
+        .collect();
+    for (_, v) in &ped_vehs {
+        if let Some(v) = v
+            && !vehs.contains(v)
+            && vehs.len() < WORLD_MAX_VEHS + 8
+        {
+            vehs.push(*v);
+        }
+    }
+
+    let now = Instant::now();
+    let Ok(mut prev_g) = PREV.try_lock() else {
+        return;
+    };
+    let prev = prev_g.get_or_insert_with(HashMap::new);
+    let mut seen: Vec<u64> = Vec::with_capacity(peds.len() + vehs.len());
+    let mut vel_of = |ptr: u64, pos: [f32; 3]| -> [f32; 3] {
+        seen.push(ptr);
+        let v = match prev.get(&ptr) {
+            Some((pp, t)) => {
+                let dt = now.duration_since(*t).as_secs_f32().clamp(0.02, 1.0);
+                [
+                    ((pos[0] - pp[0]) / dt).clamp(-80.0, 80.0),
+                    ((pos[1] - pp[1]) / dt).clamp(-80.0, 80.0),
+                    ((pos[2] - pp[2]) / dt).clamp(-80.0, 80.0),
+                ]
+            }
+            None => [0.0; 3],
+        };
+        prev.insert(ptr, (pos, now));
+        v
+    };
+
+    let mut ents: Vec<crate::coop_world::WorldEntity> = Vec::with_capacity(peds.len() + vehs.len());
+    for &v in &vehs {
+        let Some((_, fwd, _, pos)) = trainer::read_entity_basis_and_pos(v, rvas) else {
+            continue;
+        };
+        let model = read_entity_model_hash64(v);
+        if model == 0 {
+            continue;
+        }
+        ents.push(crate::coop_world::WorldEntity {
+            id: world_ent_id(v),
+            kind: crate::coop_world::KIND_VEH,
+            flags: 0,
+            model,
+            pos,
+            heading_deg: heading_from_fwd(fwd),
+            vel: vel_of(v, pos),
+            veh_id: 0,
+            weapon: 0,
+            target: 0,
+        });
+    }
+    let mut drivers: Vec<u64> = Vec::new();
+    // The players an NPC can be shooting at: us and every other player's copy.
+    let mut players: Vec<(u16, [f32; 3])> = vec![(crate::coop_world::player_code(crate::coop::local_peer_id()), my_pos)];
+    for p in peers {
+        players.push((
+            crate::coop_world::player_code(p.peer_id),
+            if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos },
+        ));
+    }
+    let tasked: Vec<(u64, u32)> = WORLD_COP_TASKS
+        .try_lock()
+        .map(|t| t.iter().map(|e| (e.npc, e.peer_id)).collect())
+        .unwrap_or_default();
+    // Our bodyguards fight for us: never shooting "at a player".
+    let guards: Vec<u64> = BODYGUARDS.try_lock().map(|g| g.clone()).unwrap_or_default();
+    let mut guns = WORLD_NPC_GUNS.try_lock().ok();
+    if let Some(g) = guns.as_mut().and_then(|g| g.as_mut()) {
+        g.retain(|_, v| now.duration_since(v.seen) < Duration::from_secs(10));
+    }
+    for (p, veh) in ped_vehs {
+        let Some((_, fwd, _, pos)) = trainer::read_entity_basis_and_pos(p, rvas) else {
+            continue;
+        };
+        let model = read_entity_model_hash64(p);
+        if model == 0 {
+            continue;
+        }
+        let mut flags = world_react_flag(p);
+        if is_ped_dead_safe(base, rvas, p) {
+            flags = crate::coop_world::WF_DEAD;
+        }
+        let mut veh_id = 0;
+        if let Some(v) = veh
+            && vehs.contains(&v)
+        {
+            flags |= crate::coop_world::WF_IN_VEH;
+            veh_id = world_ent_id(v);
+            // No seat lookup available: the first occupant found drives.
+            if !drivers.contains(&v) {
+                drivers.push(v);
+                flags |= crate::coop_world::WF_DRIVER;
+            }
+        }
+        // On foot and alive: the gun in its hand, and whether / at whom it is shooting.
+        let (mut weapon, mut target) = (0u32, 0u16);
+        if veh.is_none()
+            && (flags & crate::coop_world::WF_DEAD) == 0
+            && let Some(g) = guns.as_mut()
+        {
+            let who: &[(u16, [f32; 3])] = if guards.contains(&p) { &[] } else { &players };
+            let (w, firing, t) = world_npc_gun(base, rvas, g, p, pos, fwd, who, &tasked, now);
+            weapon = w;
+            target = t;
+            if firing {
+                flags |= crate::coop_world::WF_FIRING;
+            }
+        }
+        ents.push(crate::coop_world::WorldEntity {
+            id: world_ent_id(p),
+            kind: crate::coop_world::KIND_PED,
+            flags,
+            model,
+            pos,
+            heading_deg: heading_from_fwd(fwd),
+            vel: vel_of(p, pos),
+            veh_id,
+            weapon,
+            target,
+        });
+    }
+    prev.retain(|k, _| seen.contains(k));
+    // Which real NPC each sent id is, for the client's events (it killed / hurt one).
+    if let Ok(mut m) = WORLD_HOST_IDS.lock() {
+        let m = m.get_or_insert_with(HashMap::new);
+        if full {
+            m.clear();
+        }
+        for &p in &peds {
+            m.insert(world_ent_id(p), p);
+        }
+    }
+    drop(guns);
+    if tick % 1800 == 0 {
+        coop_debug_line(&format!(
+            "mundo: disparos de NPC vistos hasta ahora: {}",
+            WORLD_NPC_SHOTS_SEEN.load(Ordering::Relaxed)
+        ));
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u16;
+    // Stamped with our co-op clock (the one on our player packets): the client shows the traffic
+    // at exactly the moment it shows us.
+    crate::coop_world::set_outbox(crate::coop_world::encode_snapshot(
+        seq,
+        crate::coop::coop_clock_ms(),
+        &ents,
+    ));
+}
+
+/// The 32-bit hash of a `CWeapon*` (its item info), 0 if unknown.
+fn coop_weapon_info_hash(rvas: &RvaTable, w: u64) -> u32 {
+    if w <= 0x10000 || rvas.item_info_hash == 0 {
+        return 0;
+    }
+    trainer::safe_read::<u64>((w + 0x28) as usize)
+        .filter(|&ii| ii > 0x10000)
+        .and_then(|ii| trainer::safe_read::<u32>((ii + rvas.item_info_hash) as usize))
+        .unwrap_or(0)
+}
+
+/// Host: what we know of an NPC's gun between snapshots.
+struct NpcGun {
+    wep: u64,
+    clip: i32,
+    /// Last time its clip went down (a shot).
+    fired_at: Option<Instant>,
+    /// Who it was shooting at then (`player_code`), 0 = no player.
+    target: u16,
+    seen: Instant,
+}
+
+/// Host: the guns of the NPCs sent in the snapshots (by `CPed*`).
+static WORLD_NPC_GUNS: Mutex<Option<HashMap<u64, NpcGun>>> = Mutex::new(None);
+static WORLD_NPC_SHOTS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+/// Host: an NPC's weapon hash in hand (0 = none / unarmed), whether it fired in the last 0.6 s and
+/// at which player (`player_code`; 0 = none). The target is the one it is told to fight (cops on
+/// the other players), or else the player its body faces (within ~35 degrees, 150 m).
+#[allow(clippy::too_many_arguments)]
+fn world_npc_gun(
+    base: u64,
+    rvas: &RvaTable,
+    guns: &mut Option<HashMap<u64, NpcGun>>,
+    npc: u64,
+    pos: [f32; 3],
+    fwd: [f32; 3],
+    players: &[(u16, [f32; 3])],
+    tasked: &[(u64, u32)],
+    now: Instant,
+) -> (u32, bool, u16) {
+    let guns = guns.get_or_insert_with(HashMap::new);
+    let w = coop_proxy_weapon(base, rvas, npc);
+    let hash = coop_weapon_info_hash(rvas, w);
+    if w == 0 || hash == 0 || hash == rvas.weapon_unarmed_human {
+        guns.remove(&npc);
+        return (0, false, 0);
+    }
+    let clip = read_weapon_clip_counts(w, rvas).0;
+    let g = guns.entry(npc).or_insert(NpcGun { wep: w, clip, fired_at: None, target: 0, seen: now });
+    g.seen = now;
+    if g.wep != w {
+        g.wep = w;
+        g.clip = clip;
+    } else if clip < g.clip && coop_weapon_shoots(hash) {
+        g.fired_at = Some(now);
+        WORLD_NPC_SHOTS_SEEN.fetch_add(1, Ordering::Relaxed);
+        g.target = if let Some(&(_, pid)) = tasked.iter().find(|t| t.0 == npc) {
+            crate::coop_world::player_code(pid)
+        } else {
+            let l = fwd[0].hypot(fwd[1]).max(0.001);
+            let dir = [fwd[0] / l, fwd[1] / l];
+            players
+                .iter()
+                .filter_map(|&(code, pp)| {
+                    let (dx, dy) = (pp[0] - pos[0], pp[1] - pos[1]);
+                    let d = dx.hypot(dy);
+                    let cos = (dx * dir[0] + dy * dir[1]) / d.max(0.01);
+                    (d < 150.0 && (cos > 0.82 || d < 2.0)).then_some(((1.0 - cos) * 60.0 + d * 0.02, code))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or(0, |b| b.1)
+        };
+    }
+    g.clip = clip;
+    let firing = g.fired_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(600));
+    let aiming_at = if g.fired_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(3)) {
+        g.target
+    } else {
+        0
+    };
+    (hash, firing, aiming_at)
+}
+
+/// Host: an NPC we told to fight another player's copy (it was shooting at us all and that player
+/// was nearer).
+struct CopTask {
+    npc: u64,
+    peer_id: u32,
+    /// Their copy it was told to fight (a new copy = let go, it is told again).
+    proxy: u64,
+    at: Instant,
+    /// We were wanted when it was given (it ends when we are not any more).
+    wanted: bool,
+}
+
+static WORLD_COP_TASKS: Mutex<Vec<CopTask>> = Mutex::new(Vec::new());
+
+/// Host: the police (and anyone shooting at the players) also go for the other players: an NPC
+/// shooting at a player that has another player's copy nearer turns on that copy (half each when
+/// both are about as near). Its copy over there then shoots that player for real.
+fn step_coop_world_police(
+    base: u64,
+    rvas: &RvaTable,
+    tick: u64,
+    local_ped: u64,
+    peers: &[crate::coop::RemotePeerRenderState],
+) {
+    if tick % 20 != 7
+        || crate::coop::current_mode() != crate::coop::COOP_MODE_HOST
+        || !crate::coop_world::host_share_enabled()
+    {
+        return;
+    }
+    let Some((_, _, _, my_pos)) = trainer::read_entity_basis_and_pos(local_ped, rvas) else {
+        return;
+    };
+    let Ok(mut tasks) = WORLD_COP_TASKS.try_lock() else {
+        return;
+    };
+    let now = Instant::now();
+    let wanted = read_live_wanted_level(base, rvas, local_ped) > 0;
+    // (peer id, their copy, where they are)
+    let friends: Vec<(u32, u64, [f32; 3])> = peers
+        .iter()
+        .filter(|p| {
+            !p.dead
+                && p.spawned_ped_ptr > 0x10000
+                && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p.spawned_ped_ptr)
+                && !is_ped_dead_safe(base, rvas, p.spawned_ped_ptr)
+        })
+        .map(|p| (p.peer_id, p.spawned_ped_ptr, if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos }))
+        .collect();
+    // (npc, last shot, its target)
+    let shooters: Vec<(u64, Instant, u16)> = WORLD_NPC_GUNS
+        .try_lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .map(|m| m.iter().filter_map(|(&n, v)| v.fired_at.map(|t| (n, t, v.target))).collect())
+        })
+        .unwrap_or_default();
+    let d2 = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let pos_of = |n: u64| trainer::read_entity_basis_and_pos(n, rvas).map(|b| b.3);
+    // Let go: dead / gone, their player left, nothing fired for long, we are not wanted any more,
+    // or we are much nearer now (the game's own police work takes it back).
+    tasks.retain(|t| {
+        let live = trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, t.npc) && !is_ped_dead_safe(base, rvas, t.npc);
+        let friend = friends.iter().find(|f| f.0 == t.peer_id);
+        let last = shooters.iter().find(|s| s.0 == t.npc).map_or(t.at, |s| s.1.max(t.at));
+        let mut keep = live
+            && friend.is_some_and(|f| f.1 == t.proxy)
+            && now.duration_since(last) < Duration::from_secs(25)
+            && !(t.wanted && !wanted);
+        if keep
+            && let (Some(f), Some(np)) = (friend, pos_of(t.npc))
+            && d2(np, my_pos) + 25.0 < d2(np, f.2)
+        {
+            keep = false;
+        }
+        if !keep && live {
+            coop_clear_ped_tasks(base, rvas, t.npc);
+        }
+        keep
+    });
+    if friends.is_empty() {
+        return;
+    }
+    let guards: Vec<u64> = BODYGUARDS.try_lock().map(|g| g.clone()).unwrap_or_default();
+    for (npc, at, target) in shooters {
+        if target == 0
+            || guards.contains(&npc)
+            || now.duration_since(at) > Duration::from_secs(6)
+            || tasks.iter().any(|t| t.npc == npc)
+            || read_ped_vehicle_ptr(base, rvas, npc).is_some()
+        {
+            continue;
+        }
+        let Some(np) = pos_of(npc) else {
+            continue;
+        };
+        let d_me = d2(np, my_pos);
+        let Some(&(pid, proxy, fp)) = friends.iter().min_by(|a, b| d2(np, a.2).total_cmp(&d2(np, b.2))) else {
+            continue;
+        };
+        let d_f = d2(np, fp);
+        // Already on them by itself, too far, or we are nearer (about as near: every other one).
+        if target == crate::coop_world::player_code(pid)
+            || d_f > 80.0
+            || !(d_f + 5.0 < d_me || ((d_f - d_me).abs() <= 5.0 && world_ent_id(npc) % 2 == 1))
+            || tasks.iter().filter(|t| t.peer_id == pid).count() >= 8
+        {
+            continue;
+        }
+        if issue_task_combat_ped(base, rvas, npc, proxy) {
+            tasks.push(CopTask { npc, peer_id: pid, proxy, at: now, wanted });
+            coop_debug_line(&format!(
+                "mundo: un NPC armado ({d_f:.0} m) va a por el otro jugador ({} contra él)",
+                tasks.iter().filter(|t| t.peer_id == pid).count()
+            ));
+        }
+    }
+}
+
+/// Host: what the other player did to our NPCs is a crime for the police here (the host's police
+/// are the only police near the host): a civilian killed -> 2 stars, hurt -> 1; someone armed
+/// (police) killed while we are already wanted -> one more (at most one every 20 s, up to 5).
+fn coop_shared_wanted(base: u64, rvas: &RvaTable, victim: u64, victim_armed: bool, killed: bool) {
+    static LAST_UP: Mutex<Option<Instant>> = Mutex::new(None);
+    // A kill is told again until it is dead here: counted once.
+    static COUNTED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    if rvas.fn_set_wanted_level == 0 {
+        return;
+    }
+    if killed {
+        let Ok(mut c) = COUNTED.lock() else {
+            return;
+        };
+        if c.contains(&victim) {
+            return;
+        }
+        if c.len() >= 64 {
+            c.remove(0);
+        }
+        c.push(victim);
+    }
+    let Some(me) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let cur = read_live_wanted_level(base, rvas, me);
+    let want = match (victim_armed, killed) {
+        (false, true) => 2,
+        (false, false) => 1,
+        (true, true) if cur > 0 => {
+            let Ok(mut last) = LAST_UP.lock() else {
+                return;
+            };
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) {
+                return;
+            }
+            *last = Some(Instant::now());
+            (cur + 1).min(5)
+        }
+        _ => return,
+    };
+    if want > cur {
+        let set_w: extern "system" fn(u64, i32, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
+        set_w(me, want, 0, 1, 1);
+        coop_debug_line(&format!("mundo: búsqueda compartida: {want} estrellas por lo que hizo el otro jugador"));
+    }
+}
+
+/// `SET_PED_COMBAT_MOVEMENT(0)`: fights from where it stands (never advances or takes cover).
+fn coop_set_stationary(base: u64, rvas: &RvaTable, ped: u64) {
+    if rvas.fn_set_ped_combat_movement != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, ped)
+    {
+        let set_mv: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_combat_movement) as usize) };
+        set_mv(&h, 0);
+    }
+}
+
+/// Client: rounds in an NPC copy's gun: a few while the real one fires (its copy shoots at its own
+/// pace), none otherwise (it never shoots by itself).
+fn world_copy_clip(base: u64, rvas: &RvaTable, ped: u64, firing: bool) {
+    if rvas.fn_set_ammo_in_clip == 0 {
+        return;
+    }
+    let w = coop_proxy_weapon(base, rvas, ped);
+    if w == 0 {
+        return;
+    }
+    let want = if firing { 3 } else { 0 };
+    if read_weapon_clip_counts(w, rvas).0 == want {
+        return;
+    }
+    let set_clip: extern "system" fn(u64, i32, i32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ammo_in_clip) as usize) };
+    set_clip(w, want, -1);
+}
+
+#[derive(Clone, Copy, Default)]
+struct WorldProxy {
+    ptr: u64,
+    kind: u8,
+    model: u64,
+    /// The weapon put in its hand (the host's one has it), 0 = none.
+    wep: u32,
+    /// The player it is fighting (shooting at), 0 = none; when it was told, when last seen so.
+    fight: u64,
+    fight_tick: u64,
+    fight_seen: u64,
+    /// Health last seen on the copy (to tell the host when we hurt it).
+    hp: f32,
+    /// Times we told the host we killed it, and when last.
+    kills_sent: u8,
+    kill_tick: u64,
+    /// Reaction the copy is showing (`WF_HANDSUP` / `WF_COWER`).
+    react: u8,
+}
+
+/// Walk anchors used by NPC copies right now (`WORLD_WALK_PID_BIT | id`).
+static WORLD_WALK_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+const WORLD_WALK_PID_BIT: u32 = 0x8000_0000;
+/// Host: which real NPC each id sent in the last snapshot is.
+static WORLD_HOST_IDS: Mutex<Option<HashMap<u32, u64>>> = Mutex::new(None);
+/// Host: reactions we ordered `(npc, WF_HANDSUP / WF_COWER, until)`; sent in the snapshots.
+static WORLD_REACT: Mutex<Vec<(u64, u8, Instant)>> = Mutex::new(Vec::new());
+
+fn world_react_flag(ped: u64) -> u8 {
+    WORLD_REACT
+        .try_lock()
+        .ok()
+        .and_then(|g| g.iter().find(|r| r.0 == ped).map(|r| r.1))
+        .unwrap_or(0)
+}
+
+/// Kills a ped for real (health 0 through its health component, so the game runs its death).
+fn world_kill_ped(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    if ped <= 0x10000
+        || rvas.fn_get_ped_health_comp == 0
+        || rvas.fn_health_comp_set_health == 0
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        || is_ped_dead_safe(base, rvas, ped)
+    {
+        return false;
+    }
+    let _ = call_damage_proof(base, rvas, ped, false);
+    let get_hc: extern "system" fn(u64, u8) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_health_comp) as usize) };
+    let hc = get_hc(ped, 1);
+    if hc <= 0x10000 {
+        return false;
+    }
+    let set_hp: extern "system" fn(u64, f32, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_health_comp_set_health) as usize) };
+    set_hp(hc, 0.0, 0);
+    if !is_ped_dead_safe(base, rvas, ped) {
+        trigger_ped_nm_ragdoll(base, rvas, ped, 4000, 8000);
+    }
+    true
+}
+
+/// Takes `dmg` health off a ped (kills it when that is all it has).
+fn world_hurt_ped(base: u64, rvas: &RvaTable, ped: u64, dmg: f32) {
+    if rvas.fn_get_ped_health_comp == 0 || rvas.fn_health_comp_set_health == 0 {
+        return;
+    }
+    let Some((cur, _)) = ensure_read_ped_health(base, rvas, ped) else {
+        return;
+    };
+    if cur - dmg <= 0.0 {
+        let _ = world_kill_ped(base, rvas, ped);
+        return;
+    }
+    let get_hc: extern "system" fn(u64, u8) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_health_comp) as usize) };
+    let hc = get_hc(ped, 1);
+    if hc > 0x10000 {
+        let set_hp: extern "system" fn(u64, f32, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_health_comp_set_health) as usize) };
+        set_hp(hc, cur - dmg, 0);
+    }
+}
+
+/// `TASK_COWER` for `ms` milliseconds.
+fn world_cower(base: u64, rvas: &RvaTable, ped: u64, ms: i32) -> bool {
+    if rvas.fn_task_cower == 0 {
+        return false;
+    }
+    let Some(ped_h) = get_entity_script_handle(base, rvas, ped) else {
+        return false;
+    };
+    let null_h = trainer::ScriptHandle::default();
+    let cower: extern "system" fn(
+        *const trainer::ScriptHandle,
+        i32,
+        *const trainer::ScriptHandle,
+        u32,
+    ) = unsafe { std::mem::transmute((base + rvas.fn_task_cower) as usize) };
+    cower(&ped_h, ms, &null_h, 0);
+    true
+}
+
+/// Host: applies what the clients did to our NPCs (their copies of them): killed -> the real
+/// one dies here too (so we see it fall); hurt -> it loses that health and cowers.
+fn step_coop_world_events(base: u64, rvas: &RvaTable) {
+    if crate::coop::current_mode() != crate::coop::COOP_MODE_HOST {
+        return;
+    }
+    let evs = crate::coop_world::take_events();
+    if evs.is_empty() {
+        return;
+    }
+    let ids = WORLD_HOST_IDS.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+    for ev in evs {
+        let Some(&ped) = ids.get(&ev.id) else {
+            continue;
+        };
+        if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) {
+            continue;
+        }
+        // Had a gun (now, or in the last seconds: a dead one has dropped it).
+        let armed = {
+            let h = coop_weapon_info_hash(rvas, coop_proxy_weapon(base, rvas, ped));
+            (h != 0 && h != rvas.weapon_unarmed_human)
+                || WORLD_NPC_GUNS
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.as_ref().is_some_and(|m| m.contains_key(&ped)))
+        };
+        match ev.kind {
+            crate::coop_world::EVT_KILL => {
+                if world_kill_ped(base, rvas, ped) {
+                    coop_debug_line(&format!("mundo: el otro jugador ha matado al NPC {}", ev.id));
+                }
+                // Also when its copy's bullets here killed it first (then it is dead already).
+                coop_shared_wanted(base, rvas, ped, armed, true);
+            }
+            crate::coop_world::EVT_HURT => {
+                if ev.value >= 10.0 && !is_ped_dead_safe(base, rvas, ped) {
+                    coop_shared_wanted(base, rvas, ped, armed, false);
+                }
+                // Its copy here fired real bullets just now: those already hurt (no double).
+                let proxy_fired = COOP_PROXY_FIRED_MS.load(Ordering::Relaxed);
+                if proxy_fired == 0 || coop_now_ms().saturating_sub(proxy_fired) > 1500 {
+                    world_hurt_ped(base, rvas, ped, ev.value);
+                }
+                if !is_ped_dead_safe(base, rvas, ped)
+                    && read_ped_vehicle_ptr(base, rvas, ped).is_none()
+                    && world_cower(base, rvas, ped, 8000)
+                    && let Ok(mut r) = WORLD_REACT.try_lock()
+                {
+                    r.retain(|x| x.0 != ped);
+                    r.push((ped, crate::coop_world::WF_COWER, Instant::now() + Duration::from_secs(8)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// NPC reactions to the other players, ordered where the NPCs are real (the host, or each one in
+/// their own world when NPCs are not shared): someone shooting -> the people around cower; someone
+/// aiming at a person -> that one puts its hands up (a hold-up). With shared NPCs the host also
+/// does it for itself, so the other side sees the same reaction on its copies.
+fn step_coop_world_reactions(
+    base: u64,
+    rvas: &RvaTable,
+    tick: u64,
+    local_ped: u64,
+    peers: &[crate::coop::RemotePeerRenderState],
+) {
+    if tick % 6 != 1 {
+        return;
+    }
+    let mode = crate::coop::current_mode();
+    if mode == crate::coop::COOP_MODE_OFF
+        || (mode == crate::coop::COOP_MODE_CLIENT && WORLD_CLIENT_ON.load(Ordering::Relaxed))
+    {
+        return;
+    }
+    let now = Instant::now();
+    let Ok(mut react) = WORLD_REACT.try_lock() else {
+        return;
+    };
+    react.retain(|r| now < r.2 && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, r.0));
+    // (position, aim direction xy, aiming, shooting, who)
+    let mut actors: Vec<([f32; 3], [f32; 2], bool, bool, u64)> = Vec::new();
+    for p in peers {
+        if p.in_vehicle || p.spawned_ped_ptr <= 0x10000 || !(p.aiming || p.shooting) {
+            continue;
+        }
+        let (s, c) = p.interp_heading_deg.to_radians().sin_cos();
+        actors.push((p.interp_pos, [-s, c], p.aiming, p.shooting, p.spawned_ped_ptr));
+    }
+    if mode == crate::coop::COOP_MODE_HOST
+        && crate::coop_world::host_share_enabled()
+        && !peers.is_empty()
+        && COOP_LOCAL_AIM.load(Ordering::Relaxed)
+        && let Some((_, _, _, mp)) = trainer::read_entity_basis_and_pos(local_ped, rvas)
+        && let Some((_, cf, _, _)) = trainer::read_camera_mat34(base, rvas)
+    {
+        let l = cf[0].hypot(cf[1]).max(0.001);
+        actors.push((mp, [cf[0] / l, cf[1] / l], true, COOP_LOCAL_SHOOT.load(Ordering::Relaxed), local_ped));
+    }
+    if actors.is_empty() {
+        return;
+    }
+    let mut exclude: Vec<u64> = vec![local_ped];
+    exclude.extend(peers.iter().map(|p| p.spawned_ped_ptr).filter(|&p| p > 0x10000));
+    if let Ok(list) = COOP_WALK_ANCHORS.try_lock() {
+        exclude.extend(list.iter().map(|a| a.anchor));
+    }
+    // The invisible peds holding the guns of copied dropped weapons are not NPCs.
+    if let Ok(list) = COOP_ITEM_HOLDERS.try_lock() {
+        exclude.extend(list.iter().copied());
+    }
+    let usable = |n: u64| {
+        is_safe_human_npc(base, rvas, n, local_ped) && read_ped_vehicle_ptr(base, rvas, n).is_none()
+    };
+    for (pos, dir, aiming, shooting, who) in actors {
+        // Our own shots: the game already makes our NPCs flee; only others' shots need help.
+        if shooting && who != local_ped {
+            for (_, n) in
+                trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, 35.0, &exclude, 16)
+            {
+                if react.iter().any(|r| r.0 == n) || !usable(n) {
+                    continue;
+                }
+                if world_cower(base, rvas, n, 8000) {
+                    react.push((n, crate::coop_world::WF_COWER, now + Duration::from_secs(8)));
+                }
+            }
+            continue;
+        }
+        if !aiming {
+            continue;
+        }
+        // The person they point at (25 m, within ~15 degrees of their aim).
+        let mut best: Option<(f32, u64)> = None;
+        for (d, n) in
+            trainer::find_nearby_entities_in_pool(base, rvas, rvas.ped_pool, pos, 25.0, &exclude, 16)
+        {
+            let Some((_, _, _, np)) = trainer::read_entity_basis_and_pos(n, rvas) else {
+                continue;
+            };
+            let (dx, dy) = (np[0] - pos[0], np[1] - pos[1]);
+            let l = dx.hypot(dy).max(0.01);
+            let cos = (dx * dir[0] + dy * dir[1]) / l;
+            if cos < 0.966 {
+                continue;
+            }
+            let score = (1.0 - cos) * 100.0 + d * 0.05;
+            if best.is_none_or(|(b, _)| score < b) {
+                best = Some((score, n));
+            }
+        }
+        if let Some((_, n)) = best
+            && !react.iter().any(|r| r.0 == n)
+            && usable(n)
+            && issue_task_hands_up(base, rvas, n, who, 6000)
+        {
+            react.push((n, crate::coop_world::WF_HANDSUP, now + Duration::from_secs(6)));
+        }
+    }
+}
+
+static WORLD_PROXIES: Mutex<Option<HashMap<u32, WorldProxy>>> = Mutex::new(None);
+/// Async-spawned world vehicles handed over by the Co-Op vehicle spawn drain: `(id, ptr)`.
+static WORLD_NEW_VEHS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+static WORLD_CLIENT_ON: AtomicBool = AtomicBool::new(false);
+/// Client far from the host (> `WORLD_SPLIT_DIST`): its own game makes the traffic around it.
+static WORLD_CLIENT_FAR: AtomicBool = AtomicBool::new(false);
+/// World cars the local player got into: they are ours now (not moved, not shown again).
+static WORLD_TAKEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+// ---------------------------------------------------------------------------
+// Twin cars: both games can have the same car parked on the same spot (Jason's own car at his
+// house in both saves). When the other player's car copy sits inside ours, ours is hidden (no
+// collision, frozen, invisible) until the copy drives > 6 m away, so they never blow each other up.
+// ---------------------------------------------------------------------------
+static COOP_HIDDEN_TWINS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+fn coop_set_twin_hidden(base: u64, rvas: &RvaTable, v: u64, hide: bool) {
+    if hide {
+        if rvas.fn_set_entity_alpha != 0 {
+            let f: extern "system" fn(u64, u32, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+            f(v, 0, 0);
+        }
+        if rvas.fn_set_entity_collision != 0 {
+            let f: extern "system" fn(u64, u8, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+            f(v, 0, 1, 1);
+        }
+        if rvas.fn_phys_freeze != 0 {
+            let f: extern "system" fn(u64) = unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+            f(v);
+        }
+    } else {
+        if rvas.fn_reset_entity_alpha != 0 {
+            let f: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+            f(v);
+        }
+        if rvas.fn_set_entity_collision != 0 {
+            let f: extern "system" fn(u64, u8, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+            f(v, 1, 1, 1);
+        }
+        if rvas.fn_phys_unfreeze != 0 {
+            let f: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+            f(v);
+        }
+    }
+}
+
+/// Gives every hidden twin back (lobby left / world sync off).
+fn restore_coop_twins(base: u64, rvas: &RvaTable) {
+    let list: Vec<(u64, u64)> = COOP_HIDDEN_TWINS.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+    for (twin, _) in list {
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, twin) {
+            coop_set_twin_hidden(base, rvas, twin, false);
+        }
+    }
+}
+
+fn step_coop_twins(base: u64, rvas: &RvaTable, tick: u64, local_veh: u64, peers: &[crate::coop::RemotePeerRenderState]) {
+    if tick % 10 != 0 {
+        return;
+    }
+    let Ok(mut list) = COOP_HIDDEN_TWINS.lock() else {
+        return;
+    };
+    let pos_of = |v: u64| trainer::read_entity_basis_and_pos(v, rvas).map(|b| b.3);
+    list.retain(|&(twin, copy)| {
+        let twin_live = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, twin);
+        let copy_live = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, copy);
+        let near = match (pos_of(twin), pos_of(copy)) {
+            (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]) < 6.0,
+            _ => false,
+        };
+        let keep = twin_live && copy_live && near && twin != local_veh;
+        if !keep && twin_live {
+            coop_set_twin_hidden(base, rvas, twin, false);
+        }
+        keep
+    });
+    let mut exclude: Vec<u64> = vec![local_veh];
+    exclude.extend(peers.iter().map(|p| p.spawned_veh_ptr));
+    exclude.extend(list.iter().map(|t| t.0));
+    if let Ok(g) = WORLD_PROXIES.try_lock()
+        && let Some(m) = g.as_ref()
+    {
+        exclude.extend(m.values().map(|p| p.ptr));
+    }
+    exclude.retain(|&e| e > 0x10000);
+    for p in peers {
+        let copy = p.spawned_veh_ptr;
+        if copy <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, copy) {
+            continue;
+        }
+        let Some(cp) = pos_of(copy) else {
+            continue;
+        };
+        let model = read_entity_model_hash64(copy);
+        for (d, v) in trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, cp, 2.5, &exclude, 3) {
+            if model != 0 && read_entity_model_hash64(v) == model {
+                coop_set_twin_hidden(base, rvas, v, true);
+                list.push((v, copy));
+                exclude.push(v);
+                coop_debug_line(&format!("coche gemelo escondido (a {d:.1} m de la copia de {})", p.name));
+            }
+        }
+    }
+}
+
+/// Client world densities / wanted level: the host's world near the host, our own when far.
+fn world_client_apply_mode(base: u64, rvas: &RvaTable, far: bool) {
+    let own = if crate::coop::status().empty_world { 0.0 } else { 1.0 };
+    let dens = if far { own } else { 0.0 };
+    let _ = trainer::direct_set_ped_density(base, rvas, dens);
+    let _ = trainer::direct_set_veh_density(base, rvas, dens);
+    world_set_max_wanted(base, rvas, if far { 5 } else { 0 });
+}
+
+/// Requests a ped model once and reports whether it is loaded (never falls back to another model).
+fn world_model_ready(base: u64, rvas: &RvaTable, model: u64) -> bool {
+    static REQUESTED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    if rvas.fn_is_model_loaded_by_id == 0 {
+        return false;
+    }
+    let mid = resolve_model_id_any(base, rvas, model);
+    if (mid & 0x3F_FFFF) == 0x3F_FFFF {
+        return false;
+    }
+    let is_loaded: extern "system" fn(u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_is_model_loaded_by_id) as usize) };
+    if is_loaded(mid) != 0 {
+        return true;
+    }
+    if rvas.fn_request_model_by_id != 0
+        && let Ok(mut req) = REQUESTED.try_lock()
+        && !req.contains(&mid)
+        && req.len() < 128
+    {
+        req.push(mid);
+        let mut token: u32 = 0;
+        let request: extern "system" fn(*mut u32, u32) -> *mut u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_request_model_by_id) as usize) };
+        request(&mut token, mid);
+    }
+    false
+}
+
+fn world_set_max_wanted(base: u64, rvas: &RvaTable, stars: u32) {
+    if rvas.fn_set_max_wanted_level != 0 {
+        let set_max: extern "system" fn(u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_max_wanted_level) as usize) };
+        set_max(stars);
+    }
+}
+
+/// Removes every world copy and gives the client its own world back. Returns the copies to
+/// despawn (the caller owns `despawn_coop_entities`).
+fn take_world_proxies_and_restore(base: u64, rvas: &RvaTable) -> Vec<u64> {
+    let mut out: Vec<u64> = WORLD_PROXIES
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .map(|m| m.into_values().map(|p| p.ptr).collect())
+        .unwrap_or_default();
+    if let Ok(mut q) = WORLD_NEW_VEHS.lock() {
+        out.extend(q.drain(..).map(|(_, v)| v));
+    }
+    if let Ok(mut w) = WORLD_WALK_IDS.lock() {
+        w.clear();
+    }
+    WORLD_CLIENT_FAR.store(false, Ordering::Relaxed);
+    if let Ok(mut t) = WORLD_TAKEN.lock() {
+        t.clear();
+    }
+    restore_coop_twins(base, rvas);
+    if WORLD_CLIENT_ON.swap(false, Ordering::Relaxed) {
+        let dens = if crate::coop::status().empty_world { 0.0 } else { 1.0 };
+        let _ = trainer::direct_set_ped_density(base, rvas, dens);
+        let _ = trainer::direct_set_veh_density(base, rvas, dens);
+        world_set_max_wanted(base, rvas, 5);
+    }
+    out
+}
+
+/// Client: mirror the host's NPCs / traffic / police (20 Hz).
+fn step_coop_world_client(
+    base: u64,
+    rvas: &RvaTable,
+    tick: u64,
+    local_ped: u64,
+    local_veh: u64,
+    peer_peds: &[u64],
+    peer_ids: &[(u32, u64)],
+) {
+    let snap = if crate::coop::current_mode() == crate::coop::COOP_MODE_CLIENT {
+        crate::coop_world::client_snapshot(1.5)
+    } else {
+        None
+    };
+    let Some(ents) = snap else {
+        if WORLD_CLIENT_ON.load(Ordering::Relaxed) {
+            let gone = take_world_proxies_and_restore(base, rvas);
+            despawn_coop_entities(base, rvas, &gone, local_ped, local_veh, peer_peds);
+        }
+        return;
+    };
+    let Some((_, _, _, my_pos)) = trainer::read_entity_basis_and_pos(local_ped, rvas) else {
+        return;
+    };
+    // Near the host: our own world off (no ambient people / traffic, no wanted level; the host's
+    // are shown). Far from the host (its game has nothing out here): our own world back on.
+    // 20 m of hysteresis each way so the border never flickers.
+    let host_dist = peer_peds
+        .iter()
+        .filter(|&&p| p > 0x10000)
+        .filter_map(|&p| trainer::read_entity_basis_and_pos(p, rvas).map(|b| b.3))
+        .map(|h| (h[0] - my_pos[0]).hypot(h[1] - my_pos[1]))
+        .fold(f32::INFINITY, f32::min);
+    let was_far = WORLD_CLIENT_FAR.load(Ordering::Relaxed);
+    let far = if was_far {
+        host_dist.is_finite() && host_dist > WORLD_SPLIT_DIST - 20.0
+    } else {
+        host_dist.is_finite() && host_dist > WORLD_SPLIT_DIST + 20.0
+    };
+    let first = !WORLD_CLIENT_ON.swap(true, Ordering::Relaxed);
+    if first || far != was_far || tick % 120 == 0 {
+        WORLD_CLIENT_FAR.store(far, Ordering::Relaxed);
+        world_client_apply_mode(base, rvas, far);
+        if far != was_far {
+            coop_debug_line(&format!(
+                "mundo: {} (anfitrión a {host_dist:.0} m)",
+                if far { "lejos, tráfico propio" } else { "cerca, tráfico del anfitrión" }
+            ));
+        }
+    }
+    let Ok(mut g) = WORLD_PROXIES.try_lock() else {
+        return;
+    };
+    let map = g.get_or_insert_with(HashMap::new);
+    let mut despawn: Vec<u64> = Vec::new();
+
+    // Vehicles created since the last step.
+    if let Ok(mut q) = WORLD_NEW_VEHS.try_lock() {
+        for (id, v) in q.drain(..) {
+            let wanted = ents
+                .iter()
+                .find(|(e, _)| e.id == id && e.kind == crate::coop_world::KIND_VEH);
+            match wanted {
+                Some((e, _)) if !map.contains_key(&id) => {
+                    call_damage_proof(base, rvas, v, true);
+                    map.insert(
+                        id,
+                        WorldProxy { ptr: v, kind: crate::coop_world::KIND_VEH, model: e.model, ..Default::default() },
+                    );
+                }
+                _ => despawn.push(v),
+            }
+        }
+    }
+
+    // Got into one of the copies: it is our car now (it was being pulled back to where the
+    // host's car is, which made it fight the driver and flip over).
+    if local_veh > 0x10000
+        && let Some(id) = map.iter().find(|(_, p)| p.ptr == local_veh).map(|(id, _)| *id)
+    {
+        map.remove(&id);
+        call_damage_proof(base, rvas, local_veh, false);
+        if let Ok(mut t) = WORLD_TAKEN.lock() {
+            if t.len() >= 64 {
+                t.remove(0);
+            }
+            t.push(id);
+        }
+        coop_debug_line(&format!("mundo: te has subido a un coche copiado ({id}); ahora es tuyo"));
+    }
+    let taken: Vec<u32> = WORLD_TAKEN.lock().map(|t| t.clone()).unwrap_or_default();
+
+    // Copies that died in our world, changed model, or that the host no longer sends.
+    map.retain(|id, p| {
+        let pool = if p.kind == crate::coop_world::KIND_VEH { rvas.vehicle_pool } else { rvas.ped_pool };
+        let live = trainer::is_entity_live_in_pool(base, rvas, pool, p.ptr);
+        // Dead ones stay (their body lies there) while the host still sends them.
+        let still = ents
+            .iter()
+            .any(|(e, _)| e.id == *id && e.kind == p.kind && e.model == p.model);
+        if live && still {
+            true
+        } else {
+            if live {
+                despawn.push(p.ptr);
+            }
+            false
+        }
+    });
+
+    // Nearest first, so what is around us shows up first.
+    let mut order: Vec<&(crate::coop_world::WorldEntity, f32)> = ents.iter().collect();
+    order.sort_by(|a, b| {
+        let da = (a.0.pos[0] - my_pos[0]).hypot(a.0.pos[1] - my_pos[1]);
+        let db = (b.0.pos[0] - my_pos[0]).hypot(b.0.pos[1] - my_pos[1]);
+        da.total_cmp(&db)
+    });
+    let mut veh_requests = 0;
+    let mut overlap_checks = 0;
+    let copies: Vec<u64> = map.values().map(|p| p.ptr).collect();
+    // Cars found sitting on one of ours: looked at again in ~1 s, not every frame.
+    static BLOCKED: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    let mut blocked = BLOCKED.lock().map(|b| b.clone()).unwrap_or_default();
+    blocked.retain(|(_, t)| tick.saturating_sub(*t) < 60);
+    let mut ped_spawns = 0;
+    let n_veh = map.values().filter(|p| p.kind == crate::coop_world::KIND_VEH).count();
+    let n_ped = map.len() - n_veh;
+    if tick % 600 == 0 {
+        let sent_veh = ents.iter().filter(|(e, _)| e.kind == crate::coop_world::KIND_VEH).count();
+        let armed = ents.iter().filter(|(e, _)| e.weapon != 0).count();
+        let firing = ents.iter().filter(|(e, _)| (e.flags & crate::coop_world::WF_FIRING) != 0).count();
+        coop_debug_line(&format!("mundo: NPC armados {armed}, disparando {firing}"));
+        coop_debug_line(&format!(
+            "mundo: copias {n_veh}/{sent_veh} coches, {n_ped}/{} personas, esperando {} coches, tapados {}, lejos={}",
+            ents.len() - sent_veh,
+            COOP_VEH_INFLIGHT_IDS.lock().map_or(0, |l| l.len()),
+            BLOCKED.lock().map_or(0, |b| b.len()),
+            u8::from(WORLD_CLIENT_FAR.load(Ordering::Relaxed)),
+        ));
+    }
+
+    for (e, age) in order.iter().map(|x| (&x.0, x.1)) {
+        if e.kind != crate::coop_world::KIND_VEH {
+            continue;
+        }
+        let _ = age;
+        let pred = e.pos;
+        if let Some(p) = map.get(&e.id) {
+            let _ = move_coop_vehicle_smooth(base, rvas, p.ptr, pred, e.heading_deg, e.vel, false);
+        } else if !taken.contains(&e.id)
+            && !blocked.iter().any(|(b, _)| *b == e.id)
+            && !coop_inflight_has(WORLD_VEH_PID_BIT | e.id, tick)
+            && veh_requests < 3
+            && overlap_checks < 4
+            && n_veh + veh_requests < WORLD_MAX_VEHS + 8
+        {
+            // A car of our own already stands there (the same story car in both games, or ours):
+            // don't put a copy inside it. Checked again later, once it has moved.
+            overlap_checks += 1;
+            if !trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, e.pos, 3.0, &copies, 1)
+                .is_empty()
+            {
+                blocked.push((e.id, tick));
+                continue;
+            }
+            if request_coop_peer_vehicle_spawn(
+                base,
+                rvas,
+                WORLD_VEH_PID_BIT | e.id,
+                e.model,
+                e.pos,
+                e.heading_deg,
+                tick,
+            ) {
+                veh_requests += 1;
+            }
+        }
+    }
+
+    if let Ok(mut b) = BLOCKED.lock() {
+        *b = blocked;
+    }
+
+    let me_dead = is_ped_dead_safe(base, rvas, local_ped);
+    let mut walkers: Vec<u32> = Vec::new();
+    for (e, age) in order.iter().map(|x| (&x.0, x.1)) {
+        if e.kind != crate::coop_world::KIND_PED {
+            continue;
+        }
+        let host_dead = (e.flags & crate::coop_world::WF_DEAD) != 0;
+        let Some(p) = map.get(&e.id).copied() else {
+            if !host_dead
+                && ped_spawns < 3
+                && n_ped + ped_spawns < WORLD_MAX_PEDS
+                && world_model_ready(base, rvas, e.model)
+            {
+                let np = spawn_coop_peer_ped(base, rvas, local_ped, e.model, e.pos, e.heading_deg);
+                if np > 0x10000 {
+                    // spawn falls back to the player's model when it can't load the NPC's: never keep that.
+                    if read_entity_model_hash64(np) == e.model {
+                        // Can be shot / run over here: that is sent to the host (the real one).
+                        let _ = call_damage_proof(base, rvas, np, false);
+                        let hp = ensure_read_ped_health(base, rvas, np).map_or(0.0, |h| h.0);
+                        map.insert(
+                            e.id,
+                            WorldProxy {
+                                ptr: np,
+                                kind: crate::coop_world::KIND_PED,
+                                model: e.model,
+                                hp,
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        despawn.push(np);
+                    }
+                    ped_spawns += 1;
+                }
+            }
+            continue;
+        };
+        let copy_dead = is_ped_dead_safe(base, rvas, p.ptr);
+        if host_dead {
+            // Killed over there (by the host or by us): it falls here too.
+            if !copy_dead && tick % 15 == 0 {
+                let _ = world_kill_ped(base, rvas, p.ptr);
+            }
+            continue;
+        }
+        if copy_dead && p.kills_sent == 0 && !coop_local_attacked_recently() {
+            // Not killed by us (the host's shots, seen here too): the host has it already. If it
+            // lives on over there, this copy is made again (alive) as below.
+            coop_debug_line(&format!("mundo: NPC {} muerto aquí sin que atacaras: no se avisa", e.id));
+            if let Some(m) = map.get_mut(&e.id) {
+                m.kills_sent = 6;
+                m.kill_tick = tick;
+            }
+            continue;
+        }
+        if copy_dead {
+            // We killed it here: the real one must die at the host. Asked again every ~1 s until
+            // the host says it is dead; if it never does, the copy is made again (alive).
+            if p.kills_sent < 6 {
+                if p.kills_sent == 0 || tick.wrapping_sub(p.kill_tick) >= 30 {
+                    crate::coop_world::queue_event(crate::coop_world::WorldEvent {
+                        kind: crate::coop_world::EVT_KILL,
+                        id: e.id,
+                        value: 0.0,
+                    });
+                    if let Some(m) = map.get_mut(&e.id) {
+                        m.kills_sent += 1;
+                        m.kill_tick = tick;
+                    }
+                }
+            } else if tick.wrapping_sub(p.kill_tick) >= 90 {
+                map.remove(&e.id);
+                despawn.push(p.ptr);
+            }
+            continue;
+        }
+        // Hurt here (shot, hit by our car): the real one loses the same health.
+        if tick % 6 == 0
+            && let Some((hp, _)) = read_ped_health(base, rvas, p.ptr)
+        {
+            if p.hp > 0.0 && hp < p.hp - 1.0 && coop_local_attacked_recently() {
+                crate::coop_world::queue_event(crate::coop_world::WorldEvent {
+                    kind: crate::coop_world::EVT_HURT,
+                    id: e.id,
+                    value: p.hp - hp,
+                });
+            }
+            if let Some(m) = map.get_mut(&e.id) {
+                m.hp = hp;
+            }
+        }
+        // Hands up / cowering, as the host ordered on the real one.
+        let react = e.flags & (crate::coop_world::WF_HANDSUP | crate::coop_world::WF_COWER);
+        if react != p.react {
+            if (react & crate::coop_world::WF_HANDSUP) != 0 {
+                let _ = issue_task_hands_up(base, rvas, p.ptr, 0, 6000);
+            } else if (react & crate::coop_world::WF_COWER) != 0 {
+                let _ = world_cower(base, rvas, p.ptr, 8000);
+            } else {
+                coop_clear_ped_tasks(base, rvas, p.ptr);
+            }
+            if let Some(m) = map.get_mut(&e.id) {
+                m.react = react;
+            }
+        }
+        if (e.flags & crate::coop_world::WF_IN_VEH) != 0 {
+            if let Some(v) = map.get(&e.veh_id).map(|v| v.ptr)
+                && tick % 15 == 0
+                && read_ped_vehicle_ptr(base, rvas, p.ptr) != Some(v)
+            {
+                if (e.flags & crate::coop_world::WF_DRIVER) != 0 {
+                    let _ = warp_any_ped_into_vehicle(base, rvas, p.ptr, v, 0);
+                } else {
+                    let _ = seat_ped_in_any_passenger_seat(base, rvas, p.ptr, v);
+                }
+            }
+            continue;
+        }
+        if tick % 15 == 0 && read_ped_vehicle_ptr(base, rvas, p.ptr).is_some() {
+            detach_ped_from_vehicle(base, rvas, p.ptr);
+        }
+        let _ = age;
+        let pred = e.pos;
+        let cur = trainer::read_entity_basis_and_pos(p.ptr, rvas).map(|b| b.3);
+        let off = cur.map_or(99.0, |c| (c[0] - pred[0]).hypot(c[1] - pred[1]));
+        // The gun in its hand, as the real one (put away when the real one has none).
+        if e.weapon != p.wep && tick % 20 == u64::from(e.id % 20) {
+            let hash = if e.weapon != 0 { e.weapon } else { rvas.weapon_unarmed_human };
+            if hash != 0 && arm_ped_with_weapon(base, rvas, p.ptr, hash) {
+                world_copy_clip(base, rvas, p.ptr, false);
+                if let Some(m) = map.get_mut(&e.id) {
+                    m.wep = e.weapon;
+                }
+            }
+        }
+        // Shooting at one of us over there: its copy shoots that same player here, real bullets
+        // (at us: the damage is ours; at the host's copy: just seen). Only standing / walking.
+        let tgt = if e.target == 0 || e.weapon == 0 || p.wep != e.weapon || react != 0 {
+            0
+        } else if e.target == crate::coop_world::player_code(crate::coop::local_peer_id()) {
+            if me_dead { 0 } else { local_ped }
+        } else {
+            peer_ids
+                .iter()
+                .find(|(id, pp)| crate::coop_world::player_code(*id) == e.target && *pp > 0x10000)
+                .map_or(0, |x| x.1)
+        };
+        let tgt = if tgt > 0x10000 && tgt != local_ped && is_ped_dead_safe(base, rvas, tgt) { 0 } else { tgt };
+        let walking = e.vel[0].hypot(e.vel[1]) < 2.5;
+        if tgt > 0x10000 && walking {
+            if p.fight != tgt || tick.wrapping_sub(p.fight_tick) > 300 {
+                coop_set_stationary(base, rvas, p.ptr);
+                if issue_task_combat_ped(base, rvas, p.ptr, tgt) {
+                    if p.fight != tgt {
+                        coop_debug_line(&format!(
+                            "mundo: NPC {} dispara a {}",
+                            e.id,
+                            if tgt == local_ped { "ti" } else { "la copia del anfitrión" }
+                        ));
+                    }
+                    if let Some(m) = map.get_mut(&e.id) {
+                        m.fight = tgt;
+                        m.fight_tick = tick;
+                    }
+                }
+            }
+            if let Some(m) = map.get_mut(&e.id) {
+                m.fight_seen = tick;
+            }
+            world_copy_clip(base, rvas, p.ptr, (e.flags & crate::coop_world::WF_FIRING) != 0);
+            if tick % 2 == 0 && off > 0.3 {
+                let _ = move_coop_entity_smooth(base, rvas, p.ptr, rvas.ped_pool, pred, e.heading_deg);
+            }
+            continue;
+        }
+        if p.fight != 0 && (tick.wrapping_sub(p.fight_seen) > 90 || !walking || react != 0) {
+            // Not shooting at anyone any more (1.5 s without it): back to just following (its walk
+            // task is given again, the fight replaced it).
+            world_copy_clip(base, rvas, p.ptr, false);
+            if react == 0 {
+                coop_clear_ped_tasks(base, rvas, p.ptr);
+            }
+            reset_coop_walk_task(WORLD_WALK_PID_BIT | e.id);
+            if let Some(m) = map.get_mut(&e.id) {
+                m.fight = 0;
+            }
+        } else if p.fight != 0 {
+            // Between bursts: keeps aiming where it stands, no rounds.
+            world_copy_clip(base, rvas, p.ptr, false);
+            if tick % 2 == 0 && off > 0.3 {
+                let _ = move_coop_entity_smooth(base, rvas, p.ptr, rvas.ped_pool, pred, e.heading_deg);
+            }
+            continue;
+        } else if p.wep != 0 && tick % 20 == u64::from((e.id + 10) % 20) {
+            // Armed but not fighting: never fires by itself.
+            world_copy_clip(base, rvas, p.ptr, false);
+        }
+        if react != 0 {
+            // Hands up / cowering where it is; only a big miss moves it.
+            if tick % 6 == 0 && off > 2.0 {
+                let _ = move_coop_entity_smooth(base, rvas, p.ptr, rvas.ped_pool, pred, e.heading_deg);
+            }
+            continue;
+        }
+        // People walking near us walk for real (the game's walk / run animations, like the other
+        // player's copy); the rest, farther away, are moved smoothly.
+        let speed = e.vel[0].hypot(e.vel[1]);
+        let near = (pred[0] - my_pos[0]).hypot(pred[1] - my_pos[1]) < 45.0;
+        if speed > 0.4 && near && walkers.len() < 10 {
+            let wid = WORLD_WALK_PID_BIT | e.id;
+            walkers.push(wid);
+            let fake = crate::coop::RemotePeerRenderState {
+                peer_id: wid,
+                interp_pos: pred,
+                interp_heading_deg: e.heading_deg,
+                vel: e.vel,
+                ..Default::default()
+            };
+            let walked = step_coop_walk_sync(base, rvas, &fake, p.ptr, local_ped, tick);
+            if (!walked && tick % 2 == 0) || (off > 4.0 && tick % 6 == 0) {
+                let _ = move_coop_entity_smooth(base, rvas, p.ptr, rvas.ped_pool, pred, e.heading_deg);
+            }
+            continue;
+        }
+        if tick % 2 == 0 {
+            let _ = move_coop_entity_smooth(base, rvas, p.ptr, rvas.ped_pool, pred, e.heading_deg);
+        }
+    }
+    if let Ok(mut w) = WORLD_WALK_IDS.lock() {
+        *w = walkers;
+    }
+    drop(g);
+    if !despawn.is_empty() {
+        despawn_coop_entities(base, rvas, &despawn, local_ped, local_veh, peer_peds);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Co-op: things dropped on the ground (wire side in `coop_items.rs`).
+//
+// A drop is spotted as "something left my inventory" + "an object appeared on the ground next to
+// me" within a couple of seconds. That object (its model and where it lies) and what left the
+// inventory are sent to the others; they get a copy at the same spot and pick it up with E: they
+// receive the same items and the owner's original is removed.
+// ---------------------------------------------------------------------------
+
+use crate::coop_items::GroundItem;
+
+/// Kind bits of a content's quantity (see `coop_items::QTY_*`).
+const COOP_ITEM_WEAPON: u32 = crate::coop_items::QTY_WEAPON;
+const COOP_ITEM_CASH: u32 = crate::coop_items::QTY_CASH;
+const COOP_ITEM_QTY: u32 = crate::coop_items::QTY_MASK;
+
+/// An inventory item that is cash (its +0x18 is the amount in dollars).
+fn coop_item_is_cash(rvas: &RvaTable, item: u64) -> bool {
+    rvas.currency_cash_hash != 0
+        && trainer::safe_read::<u64>((item + 0x38) as usize)
+            .filter(|&m| m > 0x10000)
+            .and_then(|m| trainer::safe_read::<u32>((m + 8) as usize))
+            == Some(rvas.currency_cash_hash)
+}
+
+/// The weapon among a thing's contents (a dropped gun).
+fn coop_items_weapon_of(contents: &[(u32, u32)]) -> u32 {
+    contents.iter().find(|(_, q)| q & COOP_ITEM_WEAPON != 0).map_or(0, |(h, _)| *h)
+}
+
+/// The object in a ped's hand.
+fn coop_held_weapon_object(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
+    if rvas.fn_get_ped_held_weapon_obj == 0 {
+        return 0;
+    }
+    let Some(h) = get_entity_script_handle(base, rvas, ped) else {
+        return 0;
+    };
+    let get_held: extern "system" fn(*const trainer::ScriptHandle) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_held_weapon_obj) as usize) };
+    let o = get_held(&h);
+    if o > 0x10000 { o } else { 0 }
+}
+
+/// An invisible ped that holds the real gun a copy is made from. It stays a normal ped (a frozen
+/// one never draws its gun) until it has it; then `coop_items_park_holder`.
+fn coop_items_spawn_holder(base: u64, rvas: &RvaTable, local_ped: u64, pos: [f32; 3], weapon: u32) -> u64 {
+    let ped = spawn_coop_peer_ped(base, rvas, local_ped, 0, pos, 0.0);
+    if ped <= 0x10000 {
+        return 0;
+    }
+    if rvas.fn_set_entity_alpha != 0 {
+        let set_alpha: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+        set_alpha(ped, 0, 0);
+    }
+    call_damage_proof(base, rvas, ped, true);
+    let _ = arm_ped_with_weapon(base, rvas, ped, weapon);
+    ped
+}
+
+/// The holder let go of the gun: frozen, no collision (nobody bumps into it), unseen.
+fn coop_items_park_holder(base: u64, rvas: &RvaTable, ped: u64) {
+    if ped <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) {
+        return;
+    }
+    if rvas.fn_set_entity_collision != 0 {
+        let set_col: extern "system" fn(u64, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+        set_col(ped, 0, 1, 1);
+    }
+    if rvas.fn_phys_freeze != 0 {
+        let freeze: extern "system" fn(u64) = unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+        freeze(ped);
+    }
+    if rvas.fn_set_entity_alpha != 0 {
+        let set_alpha: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+        set_alpha(ped, 0, 0);
+    }
+}
+
+/// Weapon hash of a `CWeapon*` (same one the co-op packets carry).
+fn coop_weapon_hash(rvas: &RvaTable, wep: u64) -> Option<u32> {
+    if wep <= 0x10000 || rvas.item_info_hash == 0 {
+        return None;
+    }
+    trainer::safe_read::<u64>((wep + 0x28) as usize)
+        .filter(|&ii| ii > 0x10000)
+        .and_then(|ii| trainer::safe_read::<u32>((ii + rvas.item_info_hash) as usize))
+        .filter(|&h| h != 0)
+}
+
+/// Objects of the weapons we hold or carry (hand, back, holsters): no nearby loose ones.
+fn coop_my_weapon_objects(base: u64, rvas: &RvaTable, ped: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    if rvas.fn_get_ped_held_weapon_obj != 0
+        && let Some(ph) = get_entity_script_handle(base, rvas, ped)
+    {
+        let get_held: extern "system" fn(*const trainer::ScriptHandle) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_held_weapon_obj) as usize) };
+        let held = get_held(&ph);
+        if held > 0x10000 {
+            out.push(held);
+        }
+    }
+    if rvas.fn_resolve_slot_weapon_obj != 0
+        && let Some((mgr, _)) = get_active_weapon_mgr_and_cur(base, rvas)
+    {
+        let resolve_obj: extern "system" fn(u64, u64) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_resolve_slot_weapon_obj) as usize) };
+        for slot_entry in collect_weapon_slot_ptrs(mgr, rvas) {
+            if let Some(owner) = trainer::safe_read::<u64>(slot_entry as usize)
+                && owner > 0x10000
+                && trainer::safe_read::<u32>((owner + rvas.ped_entity_id) as usize).is_some()
+            {
+                let obj = resolve_obj(slot_entry + 0x80, owner);
+                if obj > 0x10000 && !out.contains(&obj) {
+                    out.push(obj);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Loose weapon objects lying around `pos` (a dropped gun).
+fn coop_loose_weapon_objects(base: u64, rvas: &RvaTable, pos: [f32; 3], mine: &[u64]) -> Vec<u64> {
+    if rvas.fn_get_weapon_obj_comp == 0 {
+        return Vec::new();
+    }
+    let get_wobj: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_weapon_obj_comp) as usize) };
+    trainer::find_nearby_entities_in_pool(base, rvas, rvas.object_pool, pos, 4.0, mine, 64)
+        .into_iter()
+        .map(|(_, o)| o)
+        .filter(|&o| {
+            trainer::safe_read::<u32>((o + rvas.ped_entity_id) as usize)
+                .is_some_and(|eid| eid != 0 && get_wobj(eid) > 0x10000)
+        })
+        .collect()
+}
+
+/// Every occupied `(guid, item hash, item ptr)` in one inventory SwissTable (same layout as
+/// `find_inventory_item_guid_in_table`).
+fn collect_inventory_items_in_table(
+    reader: &mut trainer::FastSafeReader,
+    groups: u32,
+    table: u64,
+    def_off: u64,
+    hash_off: u64,
+    out: &mut Vec<([u64; 2], u32, u64)>,
+) {
+    if groups == 0 || groups > 4096 || table <= 0x10000 || def_off == 0 {
+        return;
+    }
+    for g in 0..u64::from(groups) {
+        let g_addr = table.wrapping_add(g.wrapping_mul(0x190));
+        let Some(ctrl) = reader.read::<[u8; 16]>(g_addr as usize) else {
+            break;
+        };
+        for (s, &c) in ctrl.iter().enumerate() {
+            if (c & 0x80) != 0 {
+                continue;
+            }
+            let slot = g_addr + 0x10 + (s as u64) * 0x18;
+            let (Some(lo), Some(hi), Some(item)) = (
+                reader.read::<u64>(slot as usize),
+                reader.read::<u64>((slot + 8) as usize),
+                reader.read::<u64>((slot + 0x10) as usize),
+            ) else {
+                continue;
+            };
+            if item <= 0x10000 || (lo == 0 && hi == 0) || out.len() >= 512 {
+                continue;
+            }
+            let hash = reader
+                .read::<u64>((item + def_off) as usize)
+                .filter(|&d| d > 0x10000)
+                .and_then(|d| reader.read::<u32>((d + hash_off) as usize))
+                .unwrap_or(0);
+            if hash != 0 && !out.iter().any(|(g, _, _)| *g == [lo, hi]) {
+                out.push(([lo, hi], hash, item));
+            }
+        }
+    }
+}
+
+/// Everything in the local player's inventories: `(guid, item hash, item ptr)`.
+fn snapshot_inventory_items(base: u64, rvas: &RvaTable) -> Vec<([u64; 2], u32, u64)> {
+    let mut out = Vec::new();
+    if rvas.inv_item_def_off == 0 {
+        return out;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    for inv in collect_local_ped_inventories(base, rvas) {
+        if let Some(inner) = reader.read::<u64>((inv + 0x10) as usize)
+            && inner > 0x10000
+            && let (Some(groups), Some(table)) = (
+                reader.read::<u32>((inner + 0x60) as usize),
+                reader.read::<u64>((inner + 0x68) as usize),
+            )
+        {
+            collect_inventory_items_in_table(
+                &mut reader,
+                groups,
+                table,
+                rvas.inv_item_def_off,
+                rvas.inv_def_hash_off,
+                &mut out,
+            );
+        } else if let (Some(groups), Some(table)) = (
+            reader.read::<u32>((inv + 0x10) as usize),
+            reader.read::<u64>((inv + 0x18) as usize),
+        ) {
+            collect_inventory_items_in_table(
+                &mut reader,
+                groups,
+                table,
+                rvas.inv_item_def_off,
+                rvas.inv_def_hash_off,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+/// First 16 dwords of an inventory item: logged when they change, to find where a stack (three
+/// drinks...) keeps its count.
+fn read_item_words(item: u64) -> [u32; 16] {
+    trainer::safe_read::<[u32; 16]>(item as usize).unwrap_or([0; 16])
+}
+
+fn object_model_hash(obj: u64) -> u64 {
+    trainer::safe_read::<u64>((obj + 0x20) as usize)
+        .filter(|&mi| mi > 0x10000)
+        .and_then(|mi| trainer::safe_read::<u64>((mi + 0x60) as usize))
+        .unwrap_or(0)
+}
+
+/// `(position, forward axis, up axis)` of an object.
+fn object_pose(obj: u64, rvas: &RvaTable) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    trainer::read_entity_basis_and_pos(obj, rvas).map(|(_, f, u, p)| (p, f, u))
+}
+
+/// Puts an object exactly at `pos`, turned like `fwd` / `up` (lying on its side included), and
+/// keeps it there (frozen).
+fn coop_place_object(base: u64, rvas: &RvaTable, obj: u64, pos: [f32; 3], fwd: [f32; 3], up: [f32; 3]) {
+    if obj <= 0x10000 {
+        return;
+    }
+    if rvas.fn_phys_freeze != 0 {
+        let freeze: extern "system" fn(u64) = unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+        freeze(obj);
+    }
+    let norm = |v: [f32; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 1e-3 { [v[0] / l, v[1] / l, v[2] / l] } else { v }
+    };
+    let f = norm(fwd);
+    let u0 = norm(up);
+    // right = forward x up, then up again from the two (exactly square, whatever came in).
+    let r = norm([f[1] * u0[2] - f[2] * u0[1], f[2] * u0[0] - f[0] * u0[2], f[0] * u0[1] - f[1] * u0[0]]);
+    let u = [r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]];
+    if r.iter().chain(f.iter()).chain(u.iter()).all(|v| v.is_finite()) && (r[0] != 0.0 || r[1] != 0.0 || r[2] != 0.0) {
+        coop_nudge_ped(obj, (r, f, u), pos);
+    } else {
+        let _ = move_coop_entity_smooth(base, rvas, obj, rvas.object_pool, pos, (-f[0]).atan2(f[1]).to_degrees());
+    }
+}
+
+/// "Owner" of the copies we make of our OWN things whose original the game removed (we were far
+/// away): they stay on the ground for both of us, so we put them back ourselves. Real peer ids are
+/// never 0.
+const COOP_ITEMS_SELF: u32 = 0;
+/// Copies are made within this distance of us and put away (to be made again) beyond `FAR`: the
+/// game removes far objects anyway, and this way nothing is lost, only out of sight.
+const COOP_ITEMS_NEAR: f32 = 120.0;
+const COOP_ITEMS_FAR: f32 = 160.0;
+
+/// Our copy of another player's thing on the ground (or of ours, see `COOP_ITEMS_SELF`).
+struct CoopItemCopy {
+    owner: u32,
+    id: u32,
+    model: u64,
+    pos: [f32; 3],
+    fwd: [f32; 3],
+    up: [f32; 3],
+    contents: Vec<(u32, u32)>,
+    /// The copy object (0 while it is being made, or when it could not be made).
+    ptr: u64,
+    asked_at: Option<Instant>,
+    tries: u8,
+    /// Objects of that model already there when we asked for ours.
+    pre: Vec<u64>,
+    failed: bool,
+    /// A gun: made as a real one (with its finish and parts) by an invisible ped that holds it
+    /// and lets go of it. 0 = a plain object of the same model instead.
+    weapon: u32,
+    holder: u64,
+    /// Half-seconds since the holder was made at its last arming (it is armed again each one).
+    rearm: u32,
+    logged: bool,
+    /// Its object vanished right next to us: wait a moment for the inventory to say whether we
+    /// took it before making it again.
+    gone_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct CoopItemsGame {
+    /// Inventory at the last look: `(guid, item hash, first dwords, is cash)`.
+    inv: Vec<([u64; 2], u32, [u32; 16], bool)>,
+    inv_ready: bool,
+    /// Things that just left us: `(hash, quantity | kind bits, when)`.
+    lost: Vec<(u32, u32, Instant)>,
+    /// Weapons we carry (hashes) and their objects (hand / holsters) at the last look.
+    weps: Vec<u32>,
+    wep_objs: Vec<u64>,
+    weps_ready: bool,
+    /// Every object in the pool at the last look (`ptr -> model`).
+    pool: HashMap<u64, u64>,
+    pool_ready: bool,
+    /// Objects that just appeared next to us: `(ptr, model, when, a gun that left our hands)`.
+    fresh: Vec<(u64, u64, Instant, bool)>,
+    /// What we dropped (and still lies there) with its object; 0 when the game removed the
+    /// object while we were away (it stays for both: we put a copy back).
+    mine: Vec<(GroundItem, u64)>,
+    copies: Vec<CoopItemCopy>,
+    next_id: u32,
+    hint: Option<(u32, u32)>,
+    e_seen: u32,
+    e_down: bool,
+    pad_down: bool,
+    word_logs: u32,
+    /// Our originals hidden while the solo test shows its copy in their place.
+    hidden: Vec<u64>,
+    /// Originals removed because the friend picked them up: checked that they are really gone.
+    removing: Vec<(u64, u64, Instant)>,
+    /// Last look for drops: after a long gap (pause, loading, another session) everything is
+    /// looked at afresh instead of compared with a stale picture.
+    last_watch: Option<Instant>,
+    /// The gun in hand and its clip at the last look, and when that clip last changed (shooting
+    /// or reloading spends ammo: not a drop).
+    clip: (u64, i32),
+    clip_at: Option<Instant>,
+    /// When something last came into the inventory (bought, picked up): money that left then was
+    /// spent, not dropped.
+    gained_at: Option<Instant>,
+    /// When anything at all (money too) last came in: one of our drops gone then was picked up
+    /// by us (from a car too), not removed by the game.
+    got_at: Option<Instant>,
+    /// Copies dropped while the game was still making their object: `(model, spot, objects of
+    /// that model already there, when)`; their object is removed when it shows up.
+    orphans: Vec<(u64, [f32; 3], Vec<u64>, Instant)>,
+}
+
+/// The gun in a holder's hand (only if the holder is still alive).
+fn coop_items_holder_gun(base: u64, rvas: &RvaTable, holder: u64) -> u64 {
+    if holder <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, holder) {
+        return 0;
+    }
+    coop_held_weapon_object(base, rvas, holder)
+}
+
+static COOP_ITEMS_GAME: Mutex<Option<CoopItemsGame>> = Mutex::new(None);
+/// Peds holding the guns of our weapon copies (kept out of the shared NPCs).
+static COOP_ITEM_HOLDERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// There are copies / drops to clean up when the session ends.
+static COOP_ITEMS_LIVE: AtomicBool = AtomicBool::new(false);
+
+fn coop_items_destroy(base: u64, rvas: &RvaTable, obj: u64) {
+    if rvas.fn_destroy_entity != 0
+        && obj > 0x10000
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, obj)
+    {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(obj, 0);
+    }
+}
+
+/// Asks the game for a static object of `hash64` at `pos` (found afterwards in the pool, like the
+/// Spooner's props).
+fn coop_items_create_object(base: u64, rvas: &RvaTable, hash64: u64, pos: [f32; 3]) -> bool {
+    if hash64 == 0 || rvas.fn_object_params_init == 0 || rvas.fn_create_object_direct == 0 {
+        return false;
+    }
+    let model_id = resolve_model_id_any(base, rvas, hash64);
+    let mut params = trainer::ObjectCreationParams::default();
+    let init_params: extern "system" fn(*mut trainer::ObjectCreationParams, u64, u32) -> *mut u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_object_params_init) as usize) };
+    let _ = init_params(&mut params, hash64, 5);
+    let one_b = 1.0f32.to_le_bytes();
+    params.raw[0x00..0x30].fill(0);
+    params.raw[0x00..0x04].copy_from_slice(&one_b);
+    params.raw[0x14..0x18].copy_from_slice(&one_b);
+    params.raw[0x28..0x2c].copy_from_slice(&one_b);
+    params.raw[0x30..0x34].copy_from_slice(&pos[0].to_le_bytes());
+    params.raw[0x34..0x38].copy_from_slice(&pos[1].to_le_bytes());
+    params.raw[0x38..0x3c].copy_from_slice(&pos[2].to_le_bytes());
+    params.raw[0x40] = 2;
+    if (model_id & 0x3F_FFFF) != 0x3F_FFFF {
+        params.raw[0x4c..0x50].copy_from_slice(&model_id.to_le_bytes());
+    }
+    params.raw[0x6c..0x70].fill(0);
+    params.raw[0x91] |= 1;
+    params.raw[0x92] &= 0xf6;
+    let z = [0u64; 4];
+    let create_direct: extern "system" fn(
+        *mut trainer::ObjectCreationParams,
+        *const [u64; 4],
+        *const [u64; 4],
+        *const [u64; 4],
+        *const [u64; 4],
+    ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_create_object_direct) as usize) };
+    create_direct(&mut params, &z, &z, &z, &z) != -1
+}
+
+fn coop_items_contents_text(contents: &[(u32, u32)]) -> String {
+    contents
+        .iter()
+        .map(|(h, q)| {
+            let n = q & COOP_ITEM_QTY;
+            if q & COOP_ITEM_WEAPON != 0 {
+                format!("arma {h:08x}")
+            } else if q & COOP_ITEM_CASH != 0 {
+                format!("${n} ({h:08x})")
+            } else if n > 1 {
+                format!("{h:08x}x{n}")
+            } else {
+                format!("{h:08x}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How many things, for the notices: a weapon is one (its ammo comes with it), money is one.
+fn coop_items_count(contents: &[(u32, u32)]) -> u32 {
+    let has_weapon = contents.iter().any(|(_, q)| q & COOP_ITEM_WEAPON != 0);
+    contents
+        .iter()
+        .map(|(_, q)| {
+            if q & (COOP_ITEM_WEAPON | COOP_ITEM_CASH) != 0 {
+                1
+            } else if has_weapon {
+                0
+            } else {
+                (q & COOP_ITEM_QTY).min(999)
+            }
+        })
+        .sum::<u32>()
+        .max(1)
+}
+
+/// Dollars among a thing's contents.
+fn coop_items_cash(contents: &[(u32, u32)]) -> u32 {
+    contents.iter().filter(|(_, q)| q & COOP_ITEM_CASH != 0).map(|(_, q)| q & COOP_ITEM_QTY).sum()
+}
+
+/// Session over: our copies of the others' things go away; our own drops stay (they are real).
+fn coop_items_cleanup(base: u64, rvas: &RvaTable) {
+    if let Ok(mut g) = COOP_ITEMS_GAME.lock() {
+        if let Some(st) = g.as_mut() {
+            let me = read_local_ped(base, rvas).unwrap_or(0);
+            for c in st.copies.drain(..) {
+                coop_items_remove_copy(base, rvas, &c, me);
+            }
+            for h in st.hidden.drain(..) {
+                coop_items_set_hidden(base, rvas, h, false);
+            }
+            st.mine.clear();
+            st.fresh.clear();
+            st.lost.clear();
+            st.removing.clear();
+            st.orphans.clear();
+            st.hint = None;
+            st.inv_ready = false;
+            st.weps_ready = false;
+            st.pool_ready = false;
+            st.last_watch = None;
+            st.got_at = None;
+        }
+    }
+    if let Ok(mut h) = COOP_ITEM_HOLDERS.lock() {
+        h.clear();
+    }
+    COOP_ITEMS_LIVE.store(false, Ordering::Relaxed);
+}
+
+fn step_coop_items(base: u64, rvas: &RvaTable, tick: u64, ped: u64, in_vehicle: bool) {
+    let Ok(mut g) = COOP_ITEMS_GAME.try_lock() else {
+        return;
+    };
+    let st = g.get_or_insert_with(|| CoopItemsGame { next_id: 1, ..Default::default() });
+    let Some((_, _, _, me)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let now = Instant::now();
+    if tick % 5 == 0 {
+        coop_items_sync_copies(base, rvas, st, now, ped);
+    }
+    coop_items_pickup(base, rvas, st, me, in_vehicle);
+    if tick % 10 == 3 {
+        coop_items_watch_drops(base, rvas, st, me, now);
+    }
+    COOP_ITEMS_LIVE.store(!st.copies.is_empty() || !st.mine.is_empty(), Ordering::Relaxed);
+    if let Ok(mut h) = COOP_ITEM_HOLDERS.try_lock() {
+        h.clear();
+        h.extend(st.copies.iter().map(|c| c.holder).filter(|&p| p > 0x10000));
+    }
+}
+
+/// Copies of the others' things: made when they appear in their lists, removed when they leave.
+fn coop_items_sync_copies(base: u64, rvas: &RvaTable, st: &mut CoopItemsGame, now: Instant, local_ped: u64) {
+    let claimed = crate::coop_items::my_claims();
+    let mut want: Vec<(u32, GroundItem)> = crate::coop_items::remote_items()
+        .into_iter()
+        .filter(|(o, it)| !claimed.iter().any(|c| c.owner == *o && c.id == it.id))
+        .collect();
+    // Ours whose original the game removed: put back (in the solo test the echo shows them).
+    if !crate::coop_items::echo_enabled() {
+        want.extend(st.mine.iter().filter(|m| m.1 == 0).map(|m| (COOP_ITEMS_SELF, m.0.clone())));
+    }
+    let orphans = &mut st.orphans;
+    st.copies.retain(|c| {
+        let keep = want.iter().any(|(o, it)| *o == c.owner && it.id == c.id && it.model == c.model);
+        if !keep {
+            coop_items_remove_copy(base, rvas, c, local_ped);
+            // Its object may still be on its way: removed when it shows up.
+            if c.ptr <= 0x10000 && c.weapon == 0 && !c.failed && c.asked_at.is_some() {
+                orphans.push((c.model, c.pos, c.pre.clone(), now));
+            }
+            coop_debug_line(&format!("objetos: copia {:08x}/{} quitada (ya no está en el suelo del otro)", c.owner, c.id));
+        }
+        keep
+    });
+    for (owner, it) in &want {
+        match st.copies.iter_mut().find(|c| c.owner == *owner && c.id == it.id) {
+            Some(c) => {
+                c.contents = it.contents.clone();
+                // Their original moved (rolled, was kicked): ours follows.
+                let moved = (c.pos[0] - it.pos[0]).hypot(c.pos[1] - it.pos[1]) > 0.4 || (c.pos[2] - it.pos[2]).abs() > 0.4;
+                if moved {
+                    c.pos = it.pos;
+                    c.fwd = it.fwd;
+                    c.up = it.up;
+                    if c.ptr > 0x10000 {
+                        coop_place_object(base, rvas, c.ptr, c.pos, c.fwd, c.up);
+                    }
+                }
+            }
+            None => {
+                if st.copies.len() >= 96 {
+                    continue;
+                }
+                coop_debug_line(&format!(
+                    "objetos: {} soltó modelo={:#x} en ({:.1},{:.1},{:.1}) con [{}]",
+                    if *owner == crate::coop_items::ECHO_PEER {
+                        "el eco".to_owned()
+                    } else if *owner == COOP_ITEMS_SELF {
+                        format!("tu id={} (el juego quitó el original; se vuelve a poner)", it.id)
+                    } else {
+                        format!("{owner:08x}")
+                    },
+                    it.model,
+                    it.pos[0],
+                    it.pos[1],
+                    it.pos[2],
+                    coop_items_contents_text(&it.contents),
+                ));
+                st.copies.push(CoopItemCopy {
+                    owner: *owner,
+                    id: it.id,
+                    model: it.model,
+                    pos: it.pos,
+                    fwd: it.fwd,
+                    up: it.up,
+                    contents: it.contents.clone(),
+                    ptr: 0,
+                    asked_at: None,
+                    tries: 0,
+                    pre: Vec::new(),
+                    failed: false,
+                    weapon: coop_items_weapon_of(&it.contents),
+                    holder: 0,
+                    rearm: 0,
+                    logged: false,
+                    gone_at: None,
+                });
+            }
+        }
+    }
+    // Make the copy objects (two asks per step at most) and find them once the game made them.
+    // An object found for one copy is added here at once: two copies of the same model made
+    // together on one spot must never both take the same object (the other one would be left
+    // lying there for good).
+    let mut taken: Vec<u64> = st
+        .copies
+        .iter()
+        .map(|c| c.ptr)
+        .chain(st.mine.iter().map(|m| m.1))
+        .chain(st.fresh.iter().map(|f| f.0))
+        .filter(|&p| p > 0x10000)
+        .collect();
+    let taken_now = taken.clone();
+    st.orphans.retain(|(m, pos, pre, t)| {
+        if now.duration_since(*t) > Duration::from_secs(5) {
+            return false;
+        }
+        let mut exclude = pre.clone();
+        exclude.extend_from_slice(&taken_now);
+        match trainer::find_nearest_object_in_pool_by_hash(base, rvas, *pos, 1.5, &exclude, *m) {
+            Some(p) => {
+                coop_items_destroy(base, rvas, p);
+                coop_debug_line(&format!("objetos: quitada una copia que llegó tarde (modelo {m:#x})"));
+                false
+            }
+            None => true,
+        }
+    });
+    // Our own guns (hand / holsters) and where we are: a copy can also be picked up by the game's
+    // own pickup (a real gun lying there, or a bag it lets you take): that counts as ours.
+    let my_guns = st.wep_objs.clone();
+    let gained_at = st.gained_at;
+    let me = trainer::read_entity_basis_and_pos(local_ped, rvas).map(|b| b.3);
+    let mut picked: Vec<(u32, u32)> = Vec::new();
+    let mut asks = 0;
+    for c in st.copies.iter_mut() {
+        let dist = me.map_or(0.0, |m| (m[0] - c.pos[0]).hypot(m[1] - c.pos[1]));
+        if dist > COOP_ITEMS_FAR {
+            // Far away: the object goes (the game would remove it anyway), the thing stays and
+            // is made again when we come back.
+            if c.ptr > 0x10000 || c.holder > 0x10000 || c.asked_at.is_some() || c.failed {
+                coop_items_remove_copy(base, rvas, c, local_ped);
+                if c.ptr <= 0x10000 && c.weapon == 0 && !c.failed && c.asked_at.is_some() {
+                    st.orphans.push((c.model, c.pos, c.pre.clone(), now));
+                }
+                c.ptr = 0;
+                c.holder = 0;
+                c.asked_at = None;
+                c.tries = 0;
+                c.failed = false;
+                c.gone_at = None;
+                c.weapon = coop_items_weapon_of(&c.contents);
+                coop_debug_line(&format!(
+                    "objetos: copia {:08x}/{} guardada (estás a {dist:.0} m); se vuelve a poner al acercarte",
+                    c.owner, c.id
+                ));
+            }
+            continue;
+        }
+        if c.ptr > 0x10000 && my_guns.contains(&c.ptr) {
+            picked.push((c.owner, c.id));
+            continue;
+        }
+        if c.ptr > 0x10000 {
+            if trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, c.ptr) {
+                // The holder could be handed a new gun by its game: keep that one unseen.
+                if c.holder > 0x10000 && rvas.fn_set_entity_alpha != 0 {
+                    let o = coop_items_holder_gun(base, rvas, c.holder);
+                    if o > 0x10000 && o != c.ptr {
+                        let set_alpha: extern "system" fn(u64, u32, u8) =
+                            unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+                        set_alpha(o, 0, 0);
+                    }
+                }
+                continue;
+            }
+            let close = me.is_some_and(|m| (m[0] - c.pos[0]).hypot(m[1] - c.pos[1]) < 2.5);
+            if close {
+                let gone = *c.gone_at.get_or_insert(now);
+                if gained_at.is_some_and(|g| now.duration_since(g) < Duration::from_secs(3)) {
+                    // Gone right next to us just as something came into our inventory: we took it.
+                    picked.push((c.owner, c.id));
+                    continue;
+                }
+                if now.duration_since(gone) < Duration::from_millis(1200) {
+                    continue;
+                }
+            }
+            c.gone_at = None;
+            coop_debug_line(&format!("objetos: la copia {:08x}/{} desapareció, se rehace", c.owner, c.id));
+            coop_items_remove_copy(base, rvas, c, local_ped);
+            c.ptr = 0;
+            c.holder = 0;
+            c.asked_at = None;
+            c.tries = 0;
+        }
+        if c.failed || (c.asked_at.is_none() && dist > COOP_ITEMS_NEAR) {
+            continue;
+        }
+        if c.owner == COOP_ITEMS_SELF && c.asked_at.is_none() && c.ptr <= 0x10000 {
+            let mut exclude = taken.clone();
+            exclude.extend_from_slice(&my_guns);
+            // Something of its model still lies right there (its original after all, or an
+            // earlier copy that would not go): that one is used, never a second one beside it.
+            // As the copy it can always be picked up (E, or the game's own pickup).
+            if let Some(p) = trainer::find_nearest_object_in_pool_by_hash(base, rvas, c.pos, 0.6, &exclude, c.model) {
+                taken.push(p);
+                c.ptr = p;
+                coop_debug_line(&format!("objetos: tu id={} seguía en el suelo: se usa ese", c.id));
+                continue;
+            }
+        }
+        // A gun: a real one from the holder's hand.
+        if c.weapon != 0 {
+            match c.asked_at {
+                None => {
+                    if asks >= 2 {
+                        continue;
+                    }
+                    asks += 1;
+                    c.tries += 1;
+                    c.asked_at = Some(now);
+                    c.rearm = 0;
+                    c.logged = false;
+                    c.pre = trainer::collect_objects_in_pool_by_hash(base, rvas, c.pos, 4.0, c.model);
+                    c.holder = coop_items_spawn_holder(base, rvas, local_ped, c.pos, c.weapon);
+                    if c.holder <= 0x10000 {
+                        coop_debug_line("objetos: no se pudo crear quien sujeta el arma; copia simple");
+                        c.weapon = 0;
+                        c.asked_at = None;
+                    }
+                }
+                Some(t) => {
+                    let age = now.duration_since(t);
+                    let held = coop_held_weapon_object(base, rvas, c.holder);
+                    // Not reported as "in its hand": the gun object that showed up at the holder.
+                    let near = if held > 0x10000 {
+                        0
+                    } else {
+                        let at = trainer::read_entity_basis_and_pos(c.holder, rvas).map_or(c.pos, |b| b.3);
+                        let mut exclude = c.pre.clone();
+                        exclude.extend_from_slice(&taken);
+                        trainer::find_nearest_object_in_pool_by_hash(base, rvas, at, 2.5, &exclude, c.model).unwrap_or(0)
+                    };
+                    let o = if held > 0x10000 { held } else { near };
+                    if !c.logged && (o > 0x10000 || age > Duration::from_secs(2)) {
+                        c.logged = true;
+                        coop_debug_line(&format!(
+                            "objetos: sujetador ped={:#x} tiene_arma={} en_mano={held:#x} junto={near:#x}",
+                            c.holder,
+                            u8::from(has_ped_got_weapon_native(base, rvas, c.holder, c.weapon)),
+                        ));
+                    }
+                    let half = (age.as_millis() / 500) as u32;
+                    if o > 0x10000 && rvas.fn_detach_entity != 0 {
+                        if let Some(h) = get_entity_script_handle(base, rvas, o) {
+                            let detach: extern "system" fn(*const trainer::ScriptHandle, u8, u8) =
+                                unsafe { std::mem::transmute((base + rvas.fn_detach_entity) as usize) };
+                            detach(&h, 0, 1);
+                        }
+                        if rvas.fn_reset_entity_alpha != 0 {
+                            let reset_alpha: extern "system" fn(u64) =
+                                unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+                            reset_alpha(o);
+                        }
+                        coop_place_object(base, rvas, o, c.pos, c.fwd, c.up);
+                        coop_items_park_holder(base, rvas, c.holder);
+                        c.ptr = o;
+                        taken.push(o);
+                        coop_debug_line(&format!(
+                            "objetos: copia {:08x}/{} lista: arma de verdad ({:.1} s)",
+                            c.owner,
+                            c.id,
+                            age.as_secs_f32()
+                        ));
+                    } else if half != c.rearm && age < Duration::from_secs(5) {
+                        // Again every half second: the ped may not be ready the first time, or
+                        // the gun's model still loading.
+                        c.rearm = half;
+                        let _ = arm_ped_with_weapon(base, rvas, c.holder, c.weapon);
+                    } else if age > Duration::from_secs(5) {
+                        coop_debug_line("objetos: el que sujeta el arma no la sacó; copia simple");
+                        coop_items_remove_copy(base, rvas, c, local_ped);
+                        c.holder = 0;
+                        c.weapon = 0;
+                        c.asked_at = None;
+                        c.tries = 0;
+                    }
+                }
+            }
+            continue;
+        }
+        match c.asked_at {
+            None => {
+                if asks >= 2 {
+                    continue;
+                }
+                asks += 1;
+                c.pre = trainer::collect_objects_in_pool_by_hash(base, rvas, c.pos, 4.0, c.model);
+                c.tries += 1;
+                c.asked_at = Some(now);
+                if !coop_items_create_object(base, rvas, c.model, c.pos) {
+                    coop_debug_line(&format!("objetos: el juego rechazó crear el modelo {:#x}", c.model));
+                }
+            }
+            Some(t) => {
+                let mut exclude = c.pre.clone();
+                exclude.extend_from_slice(&taken);
+                if let Some(p) = trainer::find_nearest_object_in_pool_by_hash(base, rvas, c.pos, 4.0, &exclude, c.model) {
+                    c.ptr = p;
+                    taken.push(p);
+                    coop_place_object(base, rvas, p, c.pos, c.fwd, c.up);
+                    coop_debug_line(&format!("objetos: copia {:08x}/{} lista ({:.1} s)", c.owner, c.id, now.duration_since(t).as_secs_f32()));
+                } else if now.duration_since(t) > Duration::from_secs(3) {
+                    if c.tries < 3 {
+                        c.asked_at = None;
+                    } else {
+                        c.failed = true;
+                        coop_debug_line(&format!(
+                            "objetos: no se pudo crear la copia (modelo {:#x}); se puede coger igual en su sitio",
+                            c.model
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // Picked up by the game's own pickup: the owner must remove its original (no second one to
+    // pick up), and what the game gave is all we get (nothing added on top).
+    for (owner, id) in picked {
+        if let Some(k) = st.copies.iter().position(|c| c.owner == owner && c.id == id) {
+            let c = st.copies.remove(k);
+            if c.holder > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, c.holder) {
+                despawn_coop_entities(base, rvas, &[c.holder], local_ped, 0, &[]);
+            }
+            if owner == COOP_ITEMS_SELF {
+                st.mine.retain(|m| m.0.id != id);
+                coop_debug_line(&format!(
+                    "objetos: has vuelto a coger tu id={id} con la recogida del juego [{}]",
+                    coop_items_contents_text(&c.contents)
+                ));
+                continue;
+            }
+            crate::coop_items::add_claim(owner, id);
+            coop_debug_line(&format!(
+                "objetos: cogiste {owner:08x}/{id} con la recogida del juego [{}]: avisado el dueño",
+                coop_items_contents_text(&c.contents)
+            ));
+            crate::coop_items::push_toast("Cogido", "Lo de tu amigo ya es tuyo; en su partida desaparece.");
+        }
+    }
+}
+
+/// Removes a copy's object and the ped that held its gun.
+fn coop_items_remove_copy(base: u64, rvas: &RvaTable, c: &CoopItemCopy, local_ped: u64) {
+    coop_items_destroy(base, rvas, c.ptr);
+    if c.holder > 0x10000 && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, c.holder) {
+        despawn_coop_entities(base, rvas, &[c.holder], local_ped, 0, &[]);
+    }
+}
+
+/// Next to a copy: a notice, and E (or d-pad right) picks it up.
+fn coop_items_pickup(base: u64, rvas: &RvaTable, st: &mut CoopItemsGame, me: [f32; 3], in_vehicle: bool) {
+    coop_ll_keyboard_start();
+    let e_count = COOP_LL_E_PRESSES.load(Ordering::Relaxed);
+    let e_key = crate::real_key_down(0x45);
+    let pad = pad_btn(0x0200) && !pad_btn(PAD_RB);
+    let pressed = e_count != st.e_seen || (e_key && !st.e_down) || (pad && !st.pad_down);
+    st.e_seen = e_count;
+    st.e_down = e_key;
+    st.pad_down = pad;
+    if in_vehicle {
+        st.hint = None;
+        return;
+    }
+    let near = |c: &CoopItemCopy, r: f32| (c.pos[0] - me[0]).hypot(c.pos[1] - me[1]) < r && (c.pos[2] - me[2]).abs() < 2.2;
+    let best = st
+        .copies
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| near(c, 1.8) && (c.ptr > 0x10000 || c.failed || c.asked_at.is_none()))
+        .min_by(|a, b| {
+            let da = (a.1.pos[0] - me[0]).hypot(a.1.pos[1] - me[1]);
+            let db = (b.1.pos[0] - me[0]).hypot(b.1.pos[1] - me[1]);
+            da.total_cmp(&db)
+        })
+        .map(|(i, _)| i);
+    let Some(i) = best else {
+        if let Some((o, id)) = st.hint
+            && !st.copies.iter().any(|c| c.owner == o && c.id == id && near(c, 3.0))
+        {
+            st.hint = None;
+        }
+        return;
+    };
+    let key = (st.copies[i].owner, st.copies[i].id);
+    if st.hint != Some(key) {
+        st.hint = Some(key);
+        let n = coop_items_count(&st.copies[i].contents);
+        let cash = coop_items_cash(&st.copies[i].contents);
+        let what = if cash > 0 {
+            format!("{n} {}, ${cash}", if n == 1 { "cosa" } else { "cosas" })
+        } else {
+            format!("{n} {}", if n == 1 { "cosa" } else { "cosas" })
+        };
+        crate::coop_items::push_toast("Hay algo en el suelo", &format!("Pulsa E (o la cruceta derecha) para cogerlo ({what})."));
+    }
+    if !pressed {
+        return;
+    }
+    let c = st.copies.remove(i);
+    let mut got = 0u32;
+    let mut cash = 0u32;
+    let mut failed = Vec::new();
+    // Weapons first (their ammo comes after, onto the gun).
+    let mut sorted = c.contents.clone();
+    sorted.sort_by_key(|(_, q)| q & COOP_ITEM_WEAPON == 0);
+    for &(h, q) in &sorted {
+        let n = (q & COOP_ITEM_QTY).max(1);
+        if q & COOP_ITEM_WEAPON != 0 {
+            give_single_weapon(base, rvas, h, 0, 0, true);
+            got += 1;
+        } else if q & COOP_ITEM_CASH != 0 {
+            // Money picked up off the ground goes to the pocket.
+            apply_add_story_cash_account(base, rvas, i64::from(n), 0);
+            cash += n;
+        } else {
+            // The game takes at most 999 at a time.
+            let mut left = n;
+            let mut ok = true;
+            for _ in 0..64 {
+                if left == 0 {
+                    break;
+                }
+                let k = left.min(999);
+                if !apply_give_inventory_item(base, rvas, h, k) {
+                    ok = false;
+                    break;
+                }
+                left -= k;
+            }
+            if ok {
+                got += n.min(999);
+            } else {
+                failed.push(h);
+            }
+        }
+    }
+    let me_ped = read_local_ped(base, rvas).unwrap_or(0);
+    coop_items_remove_copy(base, rvas, &c, me_ped);
+    if c.owner == COOP_ITEMS_SELF {
+        // One of ours put back: off our list (gone for the friend too), nobody to tell.
+        st.mine.retain(|m| m.0.id != c.id);
+    } else {
+        crate::coop_items::add_claim(c.owner, c.id);
+    }
+    st.hint = None;
+    coop_debug_line(&format!(
+        "objetos: cogido {:08x}/{} -> recibido {got} de [{}]{}",
+        c.owner,
+        c.id,
+        coop_items_contents_text(&c.contents),
+        if failed.is_empty() {
+            String::new()
+        } else {
+            format!(" (no se pudieron dar: {})", failed.iter().map(|h| format!("{h:08x}")).collect::<Vec<_>>().join(" "))
+        }
+    ));
+    crate::coop_items::push_toast(
+        "Cogido",
+        &if failed.is_empty() {
+            match (got, cash) {
+                (0, c) => format!("Tienes ${c} más."),
+                (g, 0) => format!("Tienes {g} {} más.", if g == 1 { "cosa" } else { "cosas" }),
+                (g, c) => format!("Tienes {g} {} y ${c} más.", if g == 1 { "cosa" } else { "cosas" }),
+            }
+        } else {
+            format!("Recibido {got}; {} no se pudo dar (mira coop_debug.log).", failed.len())
+        },
+    );
+}
+
+/// Our own drops: inventory losses matched with objects that appeared on the ground next to us.
+fn coop_items_watch_drops(base: u64, rvas: &RvaTable, st: &mut CoopItemsGame, me: [f32; 3], now: Instant) {
+    // 0. After a long gap (pause, loading, a new session) compare with nothing: what changed
+    // meanwhile was not dropped now.
+    if st.last_watch.is_some_and(|t| now.duration_since(t) > Duration::from_secs(3)) {
+        st.inv_ready = false;
+        st.weps_ready = false;
+        st.pool_ready = false;
+        st.lost.clear();
+        st.fresh.clear();
+        coop_debug_line("objetos: pausa larga: se vuelve a mirar todo desde cero");
+    }
+    st.last_watch = Some(now);
+    // The gun in hand: its clip going down (shot) or up (reloaded) spends ammo.
+    match get_active_weapon_mgr_and_cur(base, rvas) {
+        Some((_, cur)) if cur > 0x10000 => {
+            let (clip, _) = read_weapon_clip_counts(cur, rvas);
+            if st.clip.0 == cur && st.clip.1 != clip {
+                st.clip_at = Some(now);
+            }
+            st.clip = (cur, clip);
+        }
+        _ => st.clip = (0, 0),
+    }
+
+    // 1. What left (or came into) the inventory.
+    let items = snapshot_inventory_items(base, rvas);
+    let skip_inv = items.is_empty() && st.inv.len() > 3;
+    if !skip_inv {
+        let cur: Vec<([u64; 2], u32, [u32; 16], bool)> = items
+            .iter()
+            .map(|(g, h, p)| {
+                let mut w = read_item_words(*p);
+                // Unreadable this time: its count did not drop to 0, keep what we knew.
+                if w == [0; 16]
+                    && let Some(prev) = st.inv.iter().find(|x| x.0 == *g)
+                {
+                    w = prev.2;
+                }
+                (*g, *h, w, coop_item_is_cash(rvas, *p))
+            })
+            .collect();
+        if st.inv_ready {
+            for (g, h, w, is_cash) in &st.inv {
+                match cur.iter().find(|x| x.0 == *g) {
+                    None => {
+                        // A whole stack went: +0x18 says how many (1 for single things), and for
+                        // cash how many dollars.
+                        let n = w[6];
+                        let q = if *is_cash {
+                            COOP_ITEM_CASH | n.min(COOP_ITEM_QTY)
+                        } else if (1..=1_000_000).contains(&n) {
+                            n
+                        } else {
+                            1
+                        };
+                        if !*is_cash || n > 0 {
+                            st.lost.push((*h, q, now));
+                        }
+                        coop_debug_line(&format!(
+                            "inventario: sale {h:08x}{} {w:08x?}",
+                            if *is_cash { format!(" (dinero ${n})") } else { String::new() }
+                        ));
+                    }
+                    Some(c) if c.2 != *w => {
+                        // +0x18 is how many there are (ammo 90 -> 60 when a loaded gun is dropped,
+                        // a stack of drinks, the dollars of a cash stash...): the part that went is
+                        // what was dropped.
+                        let (was, now_n) = (w[6], c.2[6]);
+                        if was > now_n && *is_cash && was - now_n <= COOP_ITEM_QTY {
+                            st.lost.push((*h, COOP_ITEM_CASH | (was - now_n), now));
+                        } else if was > now_n && !*is_cash && was - now_n <= 100_000 && was <= 10_000_000 {
+                            st.lost.push((*h, was - now_n, now));
+                        } else if now_n > was {
+                            st.got_at = Some(now);
+                            if !*is_cash {
+                                st.gained_at = Some(now);
+                            }
+                            if let Some(k) = st.lost.iter().position(|(lh, _, _)| lh == h) {
+                                st.lost.remove(k);
+                            }
+                        }
+                        if st.word_logs < 60 {
+                            st.word_logs += 1;
+                            let diff: Vec<String> = (0..16)
+                                .filter(|&k| c.2[k] != w[k])
+                                .map(|k| format!("+{:#04x}: {} -> {}", k * 4, w[k], c.2[k]))
+                                .collect();
+                            coop_debug_line(&format!("inventario: {h:08x} cambia {}", diff.join(", ")));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (g, h, w, cash) in &cur {
+                if !st.inv.iter().any(|x| x.0 == *g) {
+                    st.got_at = Some(now);
+                    if !*cash {
+                        st.gained_at = Some(now);
+                    }
+                    // Back in (picked up again, moved between bags): not a drop any more.
+                    if let Some(k) = st.lost.iter().position(|(lh, _, _)| lh == h) {
+                        st.lost.remove(k);
+                    }
+                    coop_debug_line(&format!("inventario: entra {h:08x} {w:08x?}"));
+                }
+            }
+        }
+        st.inv = cur;
+        st.inv_ready = true;
+    }
+
+    // 1b. Weapons: they are not in that inventory, and a dropped gun is the very object that was
+    // in our hand (not a new one). So: a weapon we no longer carry + its object left lying here.
+    if let Some(ped) = read_local_ped(base, rvas) {
+        let carried: Vec<u32> = collect_all_carried_weapons(base, rvas)
+            .into_iter()
+            .filter_map(|w| coop_weapon_hash(rvas, w))
+            .fold(Vec::new(), |mut v, h| {
+                if !v.contains(&h) {
+                    v.push(h);
+                }
+                v
+            });
+        let objs = coop_my_weapon_objects(base, rvas, ped);
+        if st.weps_ready && !carried.is_empty() || st.weps_ready && st.weps.len() <= 1 {
+            let mut gone_any = false;
+            for &h in &st.weps {
+                if !carried.contains(&h) {
+                    gone_any = true;
+                    st.lost.push((h, COOP_ITEM_WEAPON | 1, now));
+                    coop_debug_line(&format!("armas: ya no llevas {h:08x}"));
+                }
+            }
+            for &h in &carried {
+                if !st.weps.contains(&h) {
+                    st.gained_at = Some(now);
+                    st.got_at = Some(now);
+                    if let Some(k) = st.lost.iter().position(|(lh, q, _)| *lh == h && q & COOP_ITEM_WEAPON != 0) {
+                        st.lost.remove(k);
+                    }
+                    coop_debug_line(&format!("armas: llevas {h:08x}"));
+                }
+            }
+            let ours: Vec<u64> = st
+                .copies
+                .iter()
+                .map(|c| c.ptr)
+                .chain(st.copies.iter().map(|c| coop_items_holder_gun(base, rvas, c.holder)))
+                .chain(st.mine.iter().map(|m| m.1))
+                .collect();
+            let mut loose: Vec<u64> = st
+                .wep_objs
+                .iter()
+                .copied()
+                .filter(|o| !objs.contains(o) && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, *o))
+                .collect();
+            if gone_any {
+                for o in coop_loose_weapon_objects(base, rvas, me, &objs) {
+                    if !loose.contains(&o) {
+                        loose.push(o);
+                    }
+                }
+            }
+            for o in loose {
+                let m = object_model_hash(o);
+                if m == 0 || ours.contains(&o) || st.fresh.iter().any(|f| f.0 == o) {
+                    continue;
+                }
+                if let Some((pos, _, _)) = object_pose(o, rvas)
+                    && (pos[0] - me[0]).hypot(pos[1] - me[1]) < 4.0
+                {
+                    st.fresh.push((o, m, now, true));
+                    coop_debug_line(&format!(
+                        "armas: arma suelta cerca modelo={m:#x}, altura {:+.2}",
+                        pos[2] - me[2]
+                    ));
+                }
+            }
+        }
+        if !carried.is_empty() || st.weps.len() <= 1 {
+            st.weps = carried;
+        }
+        st.wep_objs = objs;
+        st.weps_ready = true;
+    }
+
+    // 2. Objects that just appeared next to us (not our copies, not our known drops).
+    let pool = trainer::list_objects_with_model(base, rvas);
+    let ours: Vec<u64> = st
+        .copies
+        .iter()
+        .map(|c| c.ptr)
+        .chain(st.copies.iter().map(|c| coop_items_holder_gun(base, rvas, c.holder)))
+        .chain(st.mine.iter().map(|m| m.1))
+        .filter(|&p| p > 0x10000)
+        .collect();
+    if st.pool_ready {
+        for &(p, m) in &pool {
+            if m == 0 || st.pool.get(&p) == Some(&m) || ours.contains(&p) || st.fresh.iter().any(|f| f.0 == p) {
+                continue;
+            }
+            // A copy being made right now is not a drop (one that could not be made is not
+            // being made: drops of that model still count).
+            let making = st.copies.iter().any(|c| c.ptr == 0 && c.asked_at.is_some() && !c.failed && c.model == m)
+                || st.orphans.iter().any(|o| o.0 == m);
+            if making {
+                continue;
+            }
+            if let Some((pos, _, _)) = object_pose(p, rvas) {
+                let d = (pos[0] - me[0]).hypot(pos[1] - me[1]);
+                if d < 4.0 && (pos[2] - me[2]).abs() < 3.0 {
+                    st.fresh.push((p, m, now, false));
+                    coop_debug_line(&format!(
+                        "objetos: nuevo cerca modelo={m:#x} a {d:.1} m, altura {:+.2}",
+                        pos[2] - me[2]
+                    ));
+                }
+            }
+        }
+    }
+    st.pool = pool.into_iter().collect();
+    st.pool_ready = true;
+
+    // 3. Pair them: an object lying on the ground + what left the inventory around then = a drop.
+    // Ammo spent shooting / reloading and money spent buying are not drops.
+    for (h, q) in crate::coop_items::drop_spent(&mut st.lost, st.clip_at, st.gained_at) {
+        coop_debug_line(&format!(
+            "inventario: {h:08x} {} gastado (disparo, recarga o compra): no se comparte",
+            if q & COOP_ITEM_CASH != 0 { format!("${}", q & COOP_ITEM_QTY) } else { format!("x{}", q & COOP_ITEM_QTY) }
+        ));
+    }
+    let mut new_mine: Vec<(GroundItem, u64)> = Vec::new();
+    let lost = &mut st.lost;
+    let next_id = &mut st.next_id;
+    st.fresh.retain(|&(p, m, t, is_gun)| {
+        let age = now.duration_since(t);
+        if age < Duration::from_millis(500) {
+            return true;
+        }
+        if !trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, p) || object_model_hash(p) != m {
+            return false;
+        }
+        let Some((pos, fwd, up)) = object_pose(p, rvas) else {
+            return false;
+        };
+        // In a hand it moves with us at hand height; on the ground it lies lower or stays behind.
+        let on_ground = pos[2] < me[2] - 0.5 || (pos[0] - me[0]).hypot(pos[1] - me[1]) > 1.2;
+        let taken = if on_ground { crate::coop_items::take_contents(lost, t, is_gun, now) } else { None };
+        if let Some(contents) = taken {
+            let id = *next_id;
+            *next_id = next_id.wrapping_add(1).max(1);
+            new_mine.push((GroundItem { id, model: m, pos, fwd, up, contents }, p));
+            return false;
+        }
+        if age > Duration::from_secs(3) {
+            coop_debug_line(&format!(
+                "objetos: modelo={m:#x} apareció sin que saliera nada del inventario: no se comparte"
+            ));
+            return false;
+        }
+        true
+    });
+    st.lost.retain(|&(h, q, lt)| {
+        let keep = now.duration_since(lt) < Duration::from_secs(4);
+        if !keep {
+            coop_debug_line(&format!(
+                "inventario: {h:08x} (x{}) salió sin aparecer nada en el suelo (¿usado, disparado o guardado?)",
+                q & COOP_ITEM_QTY
+            ));
+        }
+        keep
+    });
+    for (it, p) in new_mine {
+        coop_debug_line(&format!(
+            "objetos: soltado id={} modelo={:#x} en ({:.1},{:.1},{:.1}) con [{}]",
+            it.id,
+            it.model,
+            it.pos[0],
+            it.pos[1],
+            it.pos[2],
+            coop_items_contents_text(&it.contents)
+        ));
+        let n = coop_items_count(&it.contents);
+        let cash = coop_items_cash(&it.contents);
+        crate::coop_items::push_toast(
+            "En el suelo, compartido",
+            &if cash > 0 {
+                format!("Tu amigo lo verá y podrá cogerlo ({n} {}, ${cash}).", if n == 1 { "cosa" } else { "cosas" })
+            } else {
+                format!("Tu amigo lo verá y podrá cogerlo ({n} {}).", if n == 1 { "cosa" } else { "cosas" })
+            },
+        );
+        st.mine.push((it, p));
+    }
+
+    // 4. Our drops: picked up by somebody else (remove ours), by us, or moved.
+    let claims = crate::coop_items::claims_on_me();
+    let in_hands = st.wep_objs.clone();
+    let got_recently = st.got_at.is_some_and(|g| now.duration_since(g) < Duration::from_secs(3));
+    let echo = crate::coop_items::echo_enabled();
+    let hidden = &mut st.hidden;
+    let removing = &mut st.removing;
+    st.mine.retain_mut(|(it, p)| {
+        let unhide = |hidden: &mut Vec<u64>, p: u64| {
+            if let Some(k) = hidden.iter().position(|&h| h == p) {
+                hidden.remove(k);
+                coop_items_set_hidden(base, rvas, p, false);
+            }
+        };
+        if *p == 0 {
+            // The game removed its original while we were away: it stays on the ground for both
+            // (our copy is put back in its place) until one of us picks it up.
+            if claims.contains(&it.id) {
+                coop_debug_line(&format!("objetos: tu amigo cogió id={} (el que se volvió a poner)", it.id));
+                crate::coop_items::push_toast("Tu amigo lo ha cogido", "Lo que dejaste en el suelo ya no está.");
+                return false;
+            }
+            return true;
+        }
+        if in_hands.contains(p) {
+            unhide(hidden, *p);
+            coop_debug_line(&format!("objetos: id={} lo has vuelto a coger tú", it.id));
+            return false;
+        }
+        if claims.contains(&it.id) {
+            // Somebody else has it now: it must be gone from our ground (checked below).
+            hidden.retain(|&h| h != *p);
+            coop_items_destroy(base, rvas, *p);
+            removing.push((*p, it.model, now));
+            coop_debug_line(&format!("objetos: tu amigo cogió id={}: quitado el original", it.id));
+            crate::coop_items::push_toast("Tu amigo lo ha cogido", "Lo que dejaste en el suelo ya no está.");
+            return false;
+        }
+        if !trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, *p) || object_model_hash(*p) != it.model {
+            hidden.retain(|&h| h != *p);
+            // Gone right where we stand: we picked it up. Gone with us away: the game cleaned it
+            // up, but it was not picked up, so it stays for both and is put back.
+            let d = (it.pos[0] - me[0]).hypot(it.pos[1] - me[1]);
+            if (d < 3.0 && (it.pos[2] - me[2]).abs() < 3.0) || (d < 15.0 && got_recently) {
+                coop_debug_line(&format!("objetos: id={} ya no está en el suelo: lo has cogido tú", it.id));
+                return false;
+            }
+            coop_debug_line(&format!(
+                "objetos: el juego quitó tu id={} (estabas a {d:.0} m): sigue en el suelo para los dos",
+                it.id
+            ));
+            *p = 0;
+            return true;
+        }
+        // Solo test: our original out of sight while its copy shows in its place.
+        let is_hidden = hidden.contains(p);
+        if echo && !is_hidden {
+            hidden.push(*p);
+            coop_items_set_hidden(base, rvas, *p, true);
+        } else if !echo && is_hidden {
+            unhide(hidden, *p);
+        }
+        // Moved (rolled, kicked): send the new spot (not every physics wobble).
+        if let Some((pos, f, u)) = object_pose(*p, rvas)
+            && ((pos[0] - it.pos[0]).hypot(pos[1] - it.pos[1]) > 0.25 || (pos[2] - it.pos[2]).abs() > 0.25)
+        {
+            it.pos = pos;
+            it.fwd = f;
+            it.up = u;
+        }
+        true
+    });
+    // Anything hidden that is no longer one of our drops comes back into view.
+    let still: Vec<u64> = st.mine.iter().map(|m| m.1).collect();
+    st.hidden.retain(|&h| {
+        let keep = still.contains(&h);
+        if !keep {
+            coop_items_set_hidden(base, rvas, h, false);
+        }
+        keep
+    });
+    // Removed originals that are still there a second later (the game did not let it be
+    // deleted): out of sight, out of reach and under the ground, so we never see it again.
+    let copy_ptrs: Vec<u64> = st.copies.iter().map(|c| c.ptr).filter(|&p| p > 0x10000).collect();
+    st.removing.retain(|&(p, m, t)| {
+        if now.duration_since(t) < Duration::from_millis(800) {
+            return true;
+        }
+        if !copy_ptrs.contains(&p)
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, p)
+            && object_model_hash(p) == m
+        {
+            coop_items_set_hidden(base, rvas, p, true);
+            if let Some((pos, f, u)) = object_pose(p, rvas) {
+                coop_place_object(base, rvas, p, [pos[0], pos[1], pos[2] - 60.0], f, u);
+            }
+            coop_debug_line(&format!("objetos: el original {p:#x} no se dejó borrar: escondido bajo el suelo"));
+        } else {
+            coop_debug_line(&format!("objetos: el original {p:#x} ya no está en tu partida"));
+        }
+        false
+    });
+    while st.mine.len() > crate::coop_items::MAX_ITEMS {
+        let (_, p) = st.mine.remove(0);
+        if let Some(k) = st.hidden.iter().position(|&h| h == p) {
+            st.hidden.remove(k);
+            coop_items_set_hidden(base, rvas, p, false);
+        }
+    }
+    crate::coop_items::set_my_items(st.mine.iter().map(|m| m.0.clone()).collect());
+}
+
+/// Hides (invisible, no collision) or shows again one of our objects.
+fn coop_items_set_hidden(base: u64, rvas: &RvaTable, obj: u64, hide: bool) {
+    if obj <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, obj) {
+        return;
+    }
+    if hide {
+        // Frozen first: without collision it would otherwise fall through the ground.
+        if rvas.fn_phys_freeze != 0 {
+            let freeze: extern "system" fn(u64) = unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+            freeze(obj);
+        }
+        if rvas.fn_set_entity_alpha != 0 {
+            let set_alpha: extern "system" fn(u64, u32, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+            set_alpha(obj, 0, 0);
+        }
+        if rvas.fn_set_entity_collision != 0 {
+            let set_col: extern "system" fn(u64, u8, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+            set_col(obj, 0, 1, 1);
+        }
+    } else {
+        if rvas.fn_reset_entity_alpha != 0 {
+            let reset_alpha: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+            reset_alpha(obj);
+        }
+        if rvas.fn_set_entity_collision != 0 {
+            let set_col: extern "system" fn(u64, u8, u8, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+            set_col(obj, 1, 1, 1);
+        }
+        if rvas.fn_phys_unfreeze != 0 {
+            let unfreeze: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+            unfreeze(obj);
         }
     }
 }
@@ -36998,6 +43188,24 @@ fn step_appearance_swap(base: u64, rvas: &RvaTable) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walk_gait_matches_their_pace_and_holds_near_borders() {
+        // Walking ~1.8 m/s, running ~5, sprinting ~7 (what the copies' logs show).
+        assert_eq!(coop_walk_gait(1, 1.8, 0.0, false), (1, 1, false));
+        assert_eq!(coop_walk_gait(1, 5.0, 0.0, false), (2, 2, false));
+        assert_eq!(coop_walk_gait(1, 7.0, 0.0, false), (3, 3, false));
+        // Near a border it keeps the gait it has (no restarts from speed noise).
+        assert_eq!(coop_walk_gait(1, 3.0, 0.0, false).0, 1);
+        assert_eq!(coop_walk_gait(2, 3.0, 0.0, false).0, 2);
+        assert_eq!(coop_walk_gait(3, 5.8, 0.0, false).0, 3);
+        assert_eq!(coop_walk_gait(2, 5.8, 0.0, false).0, 2);
+        // Clearly behind: one faster until nearly caught up; never past a sprint.
+        assert_eq!(coop_walk_gait(1, 1.8, 2.5, false), (1, 2, true));
+        assert_eq!(coop_walk_gait(1, 1.8, 1.0, true), (1, 2, true));
+        assert_eq!(coop_walk_gait(1, 1.8, 0.5, true), (1, 1, false));
+        assert_eq!(coop_walk_gait(3, 7.0, 3.0, false), (3, 3, true));
+    }
 
     static ORIG_HITS: AtomicU32 = AtomicU32::new(0);
     static CB_HITS: AtomicU32 = AtomicU32::new(0);

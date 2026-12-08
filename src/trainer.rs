@@ -9043,6 +9043,62 @@ pub fn collect_objects_in_pool_by_hash(
     out
 }
 
+/// Every live `CObject*` with its 64-bit model hash (0 when unreadable), for spotting objects that
+/// just appeared (something the player dropped). Read-only.
+pub fn list_objects_with_model(base: u64, rvas: &RvaTable) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    if base == 0 || !rvas.loaded || rvas.object_pool == 0 {
+        return out;
+    }
+    let mut reader = FastSafeReader::new();
+    let Some(pool) = reader.read::<u64>((base + rvas.object_pool) as usize) else {
+        return out;
+    };
+    if pool < 0x10000 {
+        return out;
+    }
+    let (Some(storage), Some(elem_size), Some(max_count), Some(flags_ptr)) = (
+        reader.read::<u64>((pool + rvas.pool_storage) as usize),
+        reader.read::<u32>((pool + rvas.pool_elem_size) as usize),
+        reader.read::<u32>((pool + rvas.pool_max_count) as usize),
+        reader.read::<u64>((pool + rvas.pool_flags) as usize),
+    ) else {
+        return out;
+    };
+    let valid_mask = reader.read::<u32>((pool + 0x30) as usize).unwrap_or(0);
+    if storage < 0x10000
+        || flags_ptr < 0x10000
+        || !(64..=8192).contains(&elem_size)
+        || max_count == 0
+        || max_count > 32_768
+    {
+        return out;
+    }
+    for i in 0..max_count as u64 {
+        let Some(fl) = reader.read::<u32>((flags_ptr + i * 4) as usize) else {
+            break;
+        };
+        if valid_mask != 0 {
+            if (fl & valid_mask) != valid_mask {
+                continue;
+            }
+        } else if fl == 0 {
+            continue;
+        }
+        let ent = storage + i * u64::from(elem_size);
+        if reader.read::<u64>(ent as usize).is_none_or(|v| v < 0x10000) {
+            continue;
+        }
+        let model = reader
+            .read::<u64>((ent + 0x20) as usize)
+            .filter(|&mi| mi > 0x10000)
+            .and_then(|mi| reader.read::<u64>((mi + 0x60) as usize))
+            .unwrap_or(0);
+        out.push((ent, model));
+    }
+    out
+}
+
 /// Safely walks `g_NetPlayerPool` (read-only) to locate the active local `CNetGamePlayer*`
 /// entry (`[entry + 0x2b58] == 1`) in Story Mode even when its player index isn't 0.
 pub fn find_local_net_player_in_pool(base: u64, rvas: &RvaTable) -> Option<u64> {
